@@ -79,6 +79,7 @@ VIDEO_ASPECT = 16 / 9
 VIDEO_MIN_WIDTH = 320
 VIDEO_MIN_HEIGHT = round(VIDEO_MIN_WIDTH / VIDEO_ASPECT)
 DEFAULT_STREAM_SIZE = (1280, 720)
+WIFI_SETUP_HINT = 'To set up Wifi, connect to the Crazyflie over USB\nand open "Connect to Wifi Camera".'
 
 # What the two Wifi rows in the checklist say for each way of connecting: the deck's side, then the computer's
 WIFI_CHECKLIST_TEXTS = {
@@ -200,6 +201,11 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
 
         # Supervisor
         self._supervisor_info_bitfield = 0
+        self._supervisor_info_supported = True
+        for widget in (self.supervisorTitleLabel, self.supervisorStateLabel):
+            policy = widget.sizePolicy()
+            policy.setRetainSizeWhenHidden(True)
+            widget.setSizePolicy(policy)
         self.armButton.clicked.connect(self.updateArm)
         self._update_supervisor_and_arming(False)
 
@@ -503,7 +509,15 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
         ready = deck_connected and pc_connected
         self.videoPlaceholderIconLabel.setPixmap(self._camera_pixmaps[ready])
         self.videoPlaceholderTitleLabel.setText('Camera Ready:' if ready else 'Camera Not Ready:')
-        self.videoPlaceholderHintLabel.setVisible(ready)
+        # Without a connection to the deck, tell how to set up the Wifi, which is done over USB
+        if ready:
+            hint = 'Press "Stream" to start video feed.'
+        elif not deck_connected:
+            hint = WIFI_SETUP_HINT
+        else:
+            hint = ''
+        self.videoPlaceholderHintLabel.setText(hint)
+        self.videoPlaceholderHintLabel.setVisible(bool(hint))
 
     def set_signal_strength(self, dbm):
         """Set the signal strength of the network the deck has joined, None means no signal.
@@ -596,7 +610,8 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
             self._update_supervisor_and_arming(True)
 
     def _supervisor_state(self):
-        """What the supervisor reports, as text for the user, and if it is a problem"""
+        """What the supervisor reports when it needs the user's attention, as text, and if it is a problem.
+        Empty when all is normal, as the arm button already shows if the Crazyflie is armed or can be."""
         if self._is_locked():
             return 'Locked, please reboot', True
         if self._is_crashed():
@@ -605,19 +620,19 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
             return 'Flying', False
         if self._is_tumbled():
             return 'Tumbled', True
-        if self._is_armed():
-            return ('Auto armed' if self._auto_arming() else 'Armed'), False
-        if self._can_arm():
-            return 'Ready to arm', False
-        return 'Not ready to arm', False
+        return '', False
 
     def _update_supervisor_state_label(self, connected):
-        text, is_problem = self._supervisor_state() if connected else ('Not connected', False)
+        text, is_problem = self._supervisor_state() if connected else ('', False)
         font = self.supervisorStateLabel.font()
         font.setBold(True)
         self.supervisorStateLabel.setFont(font)
         self.supervisorStateLabel.setText(text)
         self.supervisorStateLabel.setStyleSheet('color: %s' % COLOR_RED if is_problem else '')
+        # The room is kept when hidden, so the flight controls do not move when the state changes
+        shown = bool(text) and self._supervisor_info_supported
+        self.supervisorTitleLabel.setVisible(shown)
+        self.supervisorStateLabel.setVisible(shown)
 
     def _update_supervisor_and_arming(self, connected):
         self._update_supervisor_state_label(connected)
@@ -719,9 +734,14 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
             lg.add_variable(self.LOG_NAME_SUPERVISOR_INFO)
 
         # Full supervisor info is available from protocol version 7, hide it for earlier versions
-        show_supervisor = self._helper.cf.platform.get_protocol_version() >= 7
-        self.supervisorTitleLabel.setVisible(show_supervisor)
-        self.supervisorStateLabel.setVisible(show_supervisor)
+        self._supervisor_info_supported = self._helper.cf.platform.get_protocol_version() >= 7
+        if not self._supervisor_info_supported:
+            # No room is kept for it either, there is nothing to show
+            for widget in (self.supervisorTitleLabel, self.supervisorStateLabel):
+                policy = widget.sizePolicy()
+                policy.setRetainSizeWhenHidden(False)
+                widget.setSizePolicy(policy)
+        self._update_supervisor_state_label(True)
 
         try:
             self._helper.cf.log.add_config(lg)

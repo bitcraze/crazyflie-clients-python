@@ -38,7 +38,7 @@ from PyQt6.QtWidgets import (QComboBox, QGraphicsOpacityEffect, QGridLayout, QHB
 
 from cfclient.ui.widgets.accordion import Accordion
 from cfclient.ui.widgets.info_label import InfoLabel
-from cfclient.ui.widgets.segmented_control import SegmentedControl
+from cfclient.ui.widgets.segmented_control import Segment, SegmentedControl
 
 __author__ = 'Bitcraze AB'
 __all__ = ['CameraSettingsPanel']
@@ -217,6 +217,11 @@ def _label(text, info=None):
     return row
 
 
+def _current_text(control):
+    """The text of the selected segment of a control made by CameraSettingsPanel._segmented"""
+    return control.texts[control.current_index()]
+
+
 def _inline_row(text, control, info=None):
     """A label on the left and its control on the right"""
     row = QHBoxLayout()
@@ -273,7 +278,9 @@ class CameraSettingsPanel(QWidget):
         self._accordion.layout().setContentsMargins(0, 0, padding, 0)
 
     def _segmented(self, name, options, values=None):
-        control = SegmentedControl(options)
+        control = SegmentedControl()
+        control.set_segments([Segment(text) for text in options])
+        control.texts = list(options)  # for current_text(), the control only knows the index
         values = values if values is not None else options
         control.currentIndexChanged.connect(lambda i: self.settingChanged.emit(name, values[i]))
         return control
@@ -439,9 +446,9 @@ class CameraSettingsPanel(QWidget):
             _set_row_enabled(anti_flicker_row, is_auto)
             anti_flicker_row.setToolTip('Only used with auto exposure' if not is_auto else '')
             # Name the anti-flicker setting, "Auto · Off" does not say what is off
-            flicker = 'off' if anti_flicker.current_index() == 0 else anti_flicker.current_text()
-            section.set_summary('%s · Anti-flicker %s' % (auto.current_text(), flicker)
-                                if is_auto else auto.current_text())
+            flicker = 'off' if anti_flicker.current_index() == 0 else _current_text(anti_flicker)
+            section.set_summary('%s · Anti-flicker %s' % (_current_text(auto), flicker)
+                                if is_auto else _current_text(auto))
 
         auto.currentIndexChanged.connect(lambda _: update())
         anti_flicker.currentIndexChanged.connect(lambda _: update())
@@ -505,7 +512,7 @@ class CameraSettingsPanel(QWidget):
         layout.addWidget(_inline_row('Lens shading correction', lens_shading, INFO_LENS_SHADING))
 
         def update(*_):
-            section.set_summary('Sharpness %d · Lens shading %s' % (slider.value(), lens_shading.current_text()))
+            section.set_summary('Sharpness %d · Lens shading %s' % (slider.value(), _current_text(lens_shading)))
 
         slider.valueChanged.connect(update)
         lens_shading.currentIndexChanged.connect(update)

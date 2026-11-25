@@ -13,8 +13,8 @@ import os
 import time
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QLabel, QLineEdit, QSlider,
-                             QVBoxLayout, QWidget)
+from PyQt6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
+                             QSlider, QSpinBox, QVBoxLayout, QWidget)
 
 from cfclient.utils.wifi_mode import WifiMode
 
@@ -72,9 +72,52 @@ class WifiCameraDevPanel(QWidget):
         form.addRow(self._flight)
         form.addRow('Stream size', self._size)
 
+        # The Wifi dialog is opened by the main window in the real client, so this has its own to try
+        self._link = QComboBox()
+        for name, uri in (('Not connected', None), ('Radio', 'radio://0/80/2M'), ('USB', 'usb://0')):
+            self._link.addItem(name, uri)
+        self._open_dialog = QPushButton('Open Wifi dialog')
+        self._result_ok = QPushButton('Setup succeeded')
+        self._result_failed = QPushButton('Setup failed')
+        dialog_buttons = QHBoxLayout()
+        for button in (self._open_dialog, self._result_ok, self._result_failed):
+            dialog_buttons.addWidget(button)
+        # Channels for the Wifi dialog, the radio ones are read from the Crazyflie over USB in the real client
+        self._radio_channel = QSpinBox()
+        self._radio_channel.setRange(0, 125)
+        self._radio_channel.setValue(80)
+        self._radio_speed = QComboBox()
+        for speed, name in enumerate(('250 Kbit/s', '1 Mbit/s', '2 Mbit/s')):
+            self._radio_speed.addItem(name, speed)
+        self._radio_speed.setCurrentIndex(2)
+        self._deck_wifi_channel = QSpinBox()
+        self._deck_wifi_channel.setRange(0, 13)
+        self._deck_wifi_channel.setSpecialValueText('none')
+        self._fake_scan = QPushButton('Fake network scan')
+        channel_form = QFormLayout()
+        channel_form.addRow('Radio channel', self._radio_channel)
+        channel_form.addRow('Radio speed', self._radio_speed)
+        channel_form.addRow('Deck Wifi channel', self._deck_wifi_channel)
+        self._dialog = None
+
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel('Fakes camera state, not connected to anything.'))
         layout.addLayout(form)
+        layout.addWidget(QLabel('Wifi dialog (its own copy, follows the link type below)'))
+        layout.addWidget(self._link)
+        layout.addLayout(dialog_buttons)
+        layout.addLayout(channel_form)
+        layout.addWidget(self._fake_scan)
+        self._radio_channel.valueChanged.connect(self._apply_channels)
+        self._radio_speed.currentIndexChanged.connect(self._apply_channels)
+        self._deck_wifi_channel.valueChanged.connect(self._apply_channels)
+        self._fake_scan.clicked.connect(
+            lambda: self._dialog and self._dialog.set_scan_results([('Lab-Router', 1), ('Office', 6), ('Guest', 13)]))
+        self._open_dialog.clicked.connect(self._show_dialog)
+        self._link.currentIndexChanged.connect(self._apply_link)
+        self._result_ok.clicked.connect(lambda: self._dialog and self._dialog.set_setup_result(True))
+        self._result_failed.clicked.connect(
+            lambda: self._dialog and self._dialog.set_setup_result(False, 'wrong password'))
 
         for box in (self._deck, self._pc, self._signal_valid, self._stream, self._flight):
             box.toggled.connect(self._apply)
@@ -87,6 +130,23 @@ class WifiCameraDevPanel(QWidget):
         self._recording.toggled.connect(self._apply_recording)
 
         self._apply()
+
+    def _show_dialog(self):
+        from cfclient.ui.dialogs.wifi_dialog import WifiCameraDialog
+        if self._dialog is None:
+            self._dialog = WifiCameraDialog(self._tab._helper)
+        self._apply_link()
+        self._dialog.show()
+
+    def _apply_link(self, *_):
+        if self._dialog is not None:
+            self._dialog.set_link(self._link.currentData())
+            self._apply_channels()
+
+    def _apply_channels(self, *_):
+        if self._dialog is not None:
+            self._dialog.set_radio_settings(self._radio_channel.value(), self._radio_speed.currentData())
+            self._dialog.set_wifi_channel(self._deck_wifi_channel.value() or None)
 
     def _apply(self, *_):
         tab = self._tab
