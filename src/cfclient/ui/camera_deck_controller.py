@@ -1,0 +1,253 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+#
+#     ||          ____  _ __
+#  +------+      / __ )(_) /_______________ _____  ___
+#  | 0xBC |     / __  / / __/ ___/ ___/ __ `/_  / / _ \
+#  +------+    / /_/ / / /_/ /__/ /  / /_/ / / /_/  __/
+#   ||  ||    /_____/_/\__/\___/_/   \__,_/ /___/\___/
+#
+#  Copyright (C) 2011-2026 Bitcraze AB
+#
+#  Crazyflie Nano Quadcopter Client
+#
+#  This program is free software; you can redistribute it and/or
+#  modify it under the terms of the GNU General Public License
+#  as published by the Free Software Foundation; either version 2
+#  of the License, or (at your option) any later version.
+#
+#  This program is distributed in the hope that it will be useful,
+#  but WITHOUT ANY WARRANTY; without even the implied warranty of
+#  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#  GNU General Public License for more details.
+
+#  You should have received a copy of the GNU General Public License along with
+#  this program; if not, write to the Free Software Foundation, Inc.,
+#  51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
+
+
+"""
+Connects the camera settings of the UI to the camera deck.
+
+The calls to the deck block (about 30 ms each over radio, up to a second when the framing changes), and cflib does not
+allow them from its own threads, so they are made from a thread of this class. The UI only sees Qt signals.
+"""
+
+import logging
+import threading
+import time
+from collections import OrderedDict
+
+from PyQt6.QtCore import QObject, pyqtSignal
+
+from cfclient.utils.camera_deck import CameraDeck, CameraDeckError, Framing
+from cfclient.utils.camera_wifi import NO_ADDRESS, CameraWifi, WifiStatus
+
+__author__ = 'Bitcraze AB'
+__all__ = ['CameraDeckController']
+
+logger = logging.getLogger(__name__)
+
+# The deck changes these by itself when a setting is changed, so they are read again afterwards:
+# name of the setting -> (value that does it, settings to read)
+FOLLOW_UPS = {
+    'auto_exposure': (None, ('exposure_time', 'frame_rate')),
+    'auto_white_balance': (False, ('wb_gain_red', 'wb_gain_blue')),
+    # The deck keeps the exposure time, rounded to the rows of the new framing, and the frame rate depends on both
+    'framing': (None, ('exposure_time', 'frame_rate')),
+    'exposure_time': (None, ('frame_rate',)),
+    'max_frame_rate': (None, ('frame_rate',)),
+}
+# The frame rate also changes by itself, as auto exposure picks longer exposures in the dark, so it is read now and
+# then, in seconds
+FRAME_RATE_INTERVAL = 2.0
+# The Wifi of the deck is read now and then too, as it changes by itself: the network can be lost and rejoined, and the
+# dialog can make the deck join or leave one
+WIFI_INTERVAL = 2.0
+
+
+class CameraDeckController(QObject):
+    # True when the Crazyflie has a camera deck that answers
+    availabilityChanged = pyqtSignal(bool)
+    # What the deck has when it was found: the values (a dict) and the names of the settings it does not have
+    settingsRead = pyqtSignal(object, object)
+    # A change was made, with the value the deck has afterwards, which can be a little different
+    settingApplied = pyqtSignal(str, object)
+    # A change was not made: the name, a message for the user, and the value the deck still has (None if unknown)
+    settingFailed = pyqtSignal(str, str, object)
+    # What the Wifi of the deck is doing (a WifiStatus), or None when it could not be read
+    wifiStatusChanged = pyqtSignal(object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._deck = None
+        self._wifi = None
+        self._wifi_status = False       # nothing read yet, which is not the same as None
+        self._lock = threading.Condition()
+        self._tasks = []
+        self._pending = OrderedDict()   # changes not sent yet, the newest value of each setting
+        self._thread = None
+        self._stopped = False
+        self._next_poll = 0.0
+
+    # ---- called from the UI thread
+
+    def connect_crazyflie(self, cf):
+        """Look for a camera deck on a connected Crazyflie and read its settings"""
+        self._put_task(('find', cf))
+
+    def attach(self, deck, wifi=None):
+        """Use a CameraDeck, for example one with a fake endpoint, and the CameraWifi that goes with it"""
+        self._put_task(('attach', (deck, wifi)))
+
+    def disconnected(self):
+        with self._lock:
+            self._pending.clear()
+        self._put_task(('detach', None))
+
+    def request(self, name, value):
+        """Change a setting. A new value of a setting that has not been sent yet replaces the old one, so a slider
+        that is dragged does not queue up."""
+        if self._deck is None:
+            self.settingFailed.emit(name, 'No camera deck connected', None)
+            return
+        with self._lock:
+            self._pending[name] = value
+            self._lock.notify()
+        self._ensure_thread()
+
+    def stop(self):
+        with self._lock:
+            self._stopped = True
+            self._lock.notify()
+
+    # ---- the thread
+
+    def _ensure_thread(self):
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._run, name='camera-deck', daemon=True)
+            self._thread.start()
+
+    def _put_task(self, task):
+        with self._lock:
+            self._tasks.append(task)
+            self._lock.notify()
+        self._ensure_thread()
+
+    def _run(self):
+        while True:
+            poll = False
+            with self._lock:
+                while not self._stopped and not self._tasks and not self._pending:
+                    wait = None
+                    if self._deck is not None:
+                        wait = self._next_poll - time.monotonic()
+                        if wait <= 0:
+                            poll = True
+                            break
+                    self._lock.wait(wait)
+                if self._stopped:
+                    return
+                if poll:
+                    task = ('poll', None)
+                elif self._tasks:
+                    task = self._tasks.pop(0)
+                else:
+                    name, value = self._pending.popitem(last=False)
+                    task = ('set', (name, value))
+            try:
+                self._handle(*task)
+            except Exception:
+                logger.exception('The camera deck thread failed on %s', task[0])
+
+    def _handle(self, kind, argument):
+        if kind == 'find':
+            self._start(CameraDeck.from_crazyflie(argument), CameraWifi.from_crazyflie(argument))
+        elif kind == 'attach':
+            self._start(*argument)
+        elif kind == 'detach':
+            self._deck = None
+            self._wifi = None
+            self.availabilityChanged.emit(False)
+        elif kind == 'set' and self._deck is not None:
+            self._set(*argument)
+        elif kind == 'poll':
+            self._next_poll = time.monotonic() + min(FRAME_RATE_INTERVAL, WIFI_INTERVAL)
+            current = self._read_or_none('frame_rate') if self._deck is not None else None
+            if current is not None:
+                self.settingApplied.emit('frame_rate', current)
+            self._read_wifi()
+
+    def _read_wifi(self):
+        """Tell the UI what the Wifi of the deck is doing, when that is not what it was told last"""
+        if self._wifi is None:
+            return
+        joining = CameraWifi.joining
+        if joining is not None:
+            # Not read, as the states of the attempt are not what the user is waiting for
+            status = WifiStatus('connecting', joining, NO_ADDRESS, NO_ADDRESS, NO_ADDRESS, NO_ADDRESS)
+            if status != self._wifi_status:
+                self._wifi_status = status
+                self.wifiStatusChanged.emit(status)
+            return
+        try:
+            status = self._wifi.status()
+        except CameraDeckError as e:
+            # Busy while the dialog scans or joins, or the deck is not answering: the last status stays
+            logger.debug('Could not read the Wifi of the camera deck: %s', e.message)
+            if self._wifi_status is False:
+                self._wifi_status = None
+                self.wifiStatusChanged.emit(None)
+            return
+        if status != self._wifi_status:
+            self._wifi_status = status
+            self.wifiStatusChanged.emit(status)
+
+    def _start(self, deck, wifi=None):
+        self._wifi = wifi
+        self._wifi_status = False
+        if deck is None:
+            self._deck = None
+            self.availabilityChanged.emit(False)
+            return
+        try:
+            values, unavailable, errors = deck.read_all()
+        except Exception:
+            logger.exception('Could not read the camera deck')
+            self._deck = None
+            self.availabilityChanged.emit(False)
+            return
+        for name, error in errors.items():
+            logger.warning('Could not read %s: %s', name, error)
+        self._deck = deck
+        self._next_poll = time.monotonic() + FRAME_RATE_INTERVAL
+        self.settingsRead.emit(values, unavailable)
+        self.availabilityChanged.emit(True)
+        self._read_wifi()
+
+    def _set(self, name, value):
+        deck = self._deck
+        try:
+            if name == 'framing' and not isinstance(value, Framing):
+                # The UI tells the crop window and the scale, the rest of the framing stays as it is on the deck
+                crop, scale = value
+                actual = deck.set_framing(crop=crop, scale=scale)
+            else:
+                actual = deck.apply(name, value)
+        except CameraDeckError as e:
+            logger.info('Camera setting %s not changed: %s', name, e.message)
+            self.settingFailed.emit(name, e.message, self._read_or_none(name))
+            return
+        self.settingApplied.emit(name, actual)
+        trigger, follow_ups = FOLLOW_UPS.get(name, (None, ()))
+        if trigger is None or value == trigger:
+            for other in follow_ups:
+                current = self._read_or_none(other)
+                if current is not None:
+                    self.settingApplied.emit(other, current)
+
+    def _read_or_none(self, name):
+        try:
+            return self._deck.get(name)
+        except CameraDeckError:
+            return None

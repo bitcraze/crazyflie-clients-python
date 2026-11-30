@@ -197,7 +197,7 @@ QFrame#videoFrame QLabel { color: #d0d0d0; }</string></property>
           <item>
            <spacer name="supervisorSpacer">
             <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
-            <property name="sizeHint" stdset="0"><size><width>40</width><height>20</height></size></property>
+            <property name="sizeHint" stdset="0"><size><width>40</width><height>0</height></size></property>
            </spacer>
           </item>
          </layout>

@@ -50,7 +50,8 @@ dependencies = [
         "PyQt6~=6.11",
         "PyQt6-sip~=13.8",
         "pysdl2~=0.9.14 ; platform_system=='Windows' or platform_system=='Darwin'",
-        "pysdl2-dll==2.32.10 ; platform_system=='Windows' or platform_system=='Darwin'"
+        "pysdl2-dll==2.32.10 ; platform_system=='Windows' or platform_system=='Darwin'",
+        "zeroconf>=0.140",
 ]
 
 [project.urls]
@@ -74,3 +75,8 @@ include-package-data = true
 [tool.setuptools_scm]
 version_file = "src/cfclient/version.py"
 version_scheme = "no-guess-dev"
+
+# TEMPORARY, for testing the Wifi camera tab with real hardware: use the camera-deck branch of cflib, which
+# has the API service. Do NOT commit this, revert pyproject.toml and uv.lock before committing.
+[tool.uv.sources]
+cflib = { path = "../crazyflie-lib-python-camera-deck", editable = true }

@@ -1,0 +1,231 @@
+"""
+Tests that the status of the camera tab shows what the Wifi of the camera deck is doing.
+Run with: uv run python -m unittest discover test
+"""
+
+import os
+import threading
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+
+from PyQt6.QtCore import QEventLoop, QTimer  # noqa: E402
+from PyQt6.QtWidgets import QApplication  # noqa: E402
+
+from cfclient.utils import camera_wifi  # noqa: E402
+
+if not camera_wifi.WIFI_API_AVAILABLE:
+    raise unittest.SkipTest('cflib without cf.wifi')
+
+from cfclient.ui.camera_deck_controller import CameraDeckController  # noqa: E402
+import importlib  # noqa: E402
+
+tab_module = importlib.import_module('cfclient.ui.tabs.WifiCameraTab')
+from cfclient.utils.camera_deck import CameraDeck  # noqa: E402
+from cfclient.utils.camera_deck_fake import FakeCameraEndpoint, FakeWifi  # noqa: E402
+from cfclient.utils.camera_wifi import CameraWifi, WifiStatus  # noqa: E402
+from cfclient.utils.wifi_mode import WifiMode  # noqa: E402
+
+
+def collect(wifi_state_changes, wifi=None, wait=0.3):
+    """Run a controller on a fake deck and return what it said about the Wifi, after the changes were made"""
+    QApplication.instance() or QApplication([])
+    endpoint = FakeCameraEndpoint()
+    if wifi is None:
+        wifi = CameraWifi(FakeWifi(endpoint, scan_seconds=0.01, join_seconds=0.01), endpoint)
+    controller = CameraDeckController()
+    said = []
+    controller.wifiStatusChanged.connect(said.append)
+    with mock.patch('cfclient.ui.camera_deck_controller.WIFI_INTERVAL', 0.05), \
+            mock.patch('cfclient.ui.camera_deck_controller.FRAME_RATE_INTERVAL', 0.05):
+        controller.attach(CameraDeck(endpoint), wifi)
+        for change in wifi_state_changes:
+            loop = QEventLoop()
+            QTimer.singleShot(300, loop.quit)
+            loop.exec()
+            change(wifi)
+        loop = QEventLoop()
+        QTimer.singleShot(int(wait * 1000), loop.quit)
+        loop.exec()
+    controller.stop()
+    return said
+
+
+class ControllerTest(unittest.TestCase):
+    def test_the_state_is_told_when_the_deck_is_found_and_when_it_changes_only(self):
+        said = collect([lambda wifi: wifi.join('QuatroGansos', FakeWifi.PASSWORD), lambda wifi: wifi.leave()])
+        said = [s for s in said if s.state != 'connecting']       # a quick join can be seen while it goes on
+        self.assertEqual([s.state for s in said], ['disconnected', 'got_ip', 'disconnected'])
+        self.assertEqual(said[1].ssid, 'QuatroGansos')
+        self.assertEqual(said[1].ip, '192.168.68.126')
+
+
+class JoiningTest(unittest.TestCase):
+    def test_the_status_stays_joining_for_the_whole_join(self):
+        endpoint = FakeCameraEndpoint()
+        # A deck that reports 'disconnected' in the middle of the attempt, as the real one does
+        fake = FakeWifi(endpoint, scan_seconds=0.01, join_seconds=1.0, join_state=camera_wifi.WifiState.CONNECTED)
+        wifi = CameraWifi(fake, endpoint)
+        said = collect([lambda w: threading.Thread(target=w.join, args=('QuatroGansos', FakeWifi.PASSWORD)).start()],
+                       wifi=wifi, wait=1.5)
+        states = [s.state for s in said]
+        self.assertIn('connecting', states)
+        self.assertEqual(states[-1], 'got_ip')
+        self.assertNotIn('disconnected', states[states.index('connecting'):])
+        self.assertIsNone(CameraWifi.joining)
+
+
+def tab(status=None, deck_connected=False, mode=WifiMode.JOIN, network=None, pc_connected=True):
+    return SimpleNamespace(_wifi_mode=mode, _deck_wifi=status, _deck_connected=deck_connected, _network=network,
+                           _own_network=None, _pc_connected=pc_connected)
+
+
+def text(**kwargs):
+    return tab_module.WifiCameraTab._camera_status_text(tab(**kwargs))
+
+
+def status(state, ssid='QuatroGansos', ip='0.0.0.0'):
+    return WifiStatus(state, ssid, ip, '0.0.0.0', '0.0.0.0', '0.0.0.0')
+
+
+class StatusTextTest(unittest.TestCase):
+    def test_without_a_word_from_the_deck(self):
+        self.assertEqual(text(), 'Not connected to camera deck')
+
+    def test_a_deck_that_is_on_no_network(self):
+        self.assertEqual(text(status=status('disconnected', ssid='')), 'Camera deck is not on a network')
+
+    def test_a_deck_that_is_joining(self):
+        self.assertIn('joining the network "QuatroGansos"', text(status=status('connecting')))
+
+    def test_a_deck_that_could_not_join(self):
+        self.assertIn('could not join', text(status=status('failed')))
+
+    def test_a_deck_on_a_network(self):
+        self.assertEqual(text(status=status('got_ip', ip='192.168.68.126'), deck_connected=True,
+                              network='QuatroGansos'), 'Connected to: QuatroGansos')
+
+    def test_a_computer_that_is_not_on_the_network_is_told_to_join_it(self):
+        said = text(status=status('got_ip', ip='192.168.6.17'), deck_connected=True, network='Bitcraze_dev',
+                    pc_connected=False)
+        self.assertEqual(said, 'Camera deck is on "Bitcraze_dev". Join it on this computer.')
+
+
+class DeckAddressTest(unittest.TestCase):
+    def address(self, status, host=None):
+        return tab_module.WifiCameraTab._deck_address(SimpleNamespace(_deck_wifi=status, _stream_host=host))
+
+    def test_the_address_the_deck_has_is_used(self):
+        self.assertEqual(self.address(status('got_ip', ip='192.168.6.17')), '192.168.6.17')
+
+    def test_without_an_address_the_network_is_searched(self):
+        self.assertIsNone(self.address(None))
+        self.assertIsNone(self.address(status('connecting')))
+        self.assertIsNone(self.address(status('disconnected', ip='192.168.6.17')))
+
+    def test_a_host_that_was_set_wins(self):
+        self.assertEqual(self.address(status('got_ip', ip='192.168.6.17'), host='deck.local'), 'deck.local')
+
+
+class StreamButtonTest(unittest.TestCase):
+    def button(self, deck_connected, pc_connected, streaming=False, state='stopped', crazyflie=True):
+        button = mock.Mock()
+        fake = SimpleNamespace(streamButton=button, _deck_connected=deck_connected, _pc_connected=pc_connected,
+                               _isConnected=crazyflie, _streaming=streaming,
+                               _stream_controller=mock.Mock(**{'state.return_value': state}))
+        tab_module.WifiCameraTab._update_stream_button(fake)
+        tip = button.setToolTip.call_args.args[0] if button.setToolTip.called else ''
+        return button.setEnabled.call_args.args[0], tip
+
+    def test_disabled_without_a_network_for_the_deck(self):
+        enabled, reason = self.button(False, False)
+        self.assertFalse(enabled)
+        self.assertIn('not on a Wifi network', reason)
+
+    def test_disabled_when_the_computer_is_not_on_the_network(self):
+        enabled, reason = self.button(True, False)
+        self.assertFalse(enabled)
+        self.assertIn('This computer', reason)
+
+    def test_enabled_when_both_are_on_the_network(self):
+        self.assertTrue(self.button(True, True)[0])
+
+    def test_enabled_to_stop_the_video_whatever_the_status_says(self):
+        self.assertTrue(self.button(False, False, streaming=True, state='streaming')[0])
+
+    def test_enabled_to_cancel_while_the_video_is_on_its_way(self):
+        # Even when the status says otherwise: the video can be waited for in vain, and then it has to be stoppable
+        self.assertTrue(self.button(True, True, state='waiting')[0])
+        self.assertTrue(self.button(False, False, state='waiting')[0])
+
+
+class ComputerOnNetworkTest(unittest.TestCase):
+    def test_a_garbage_address_is_not_a_network(self):
+        QApplication.instance() or QApplication([])
+        self.assertFalse(tab_module._computer_is_on_network_of('not an address'))
+        self.assertFalse(tab_module._computer_is_on_network_of('0.0.0.0'))
+
+
+if __name__ == '__main__':
+    unittest.main()
+
+
+class NotConnectedTest(unittest.TestCase):
+    """The real tab, built without a Crazyflie, and what it shows to say that one has to be connected first"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.tab = tab_module.WifiCameraTab(mock.MagicMock())
+
+    def tearDown(self):
+        self.tab._shutdown()
+
+    def test_the_video_area_says_to_connect_first(self):
+        t = self.tab
+        self.assertEqual(t.videoPlaceholderTitleLabel.text(), tab_module.NOT_CONNECTED_TITLE)
+        self.assertEqual(t.videoPlaceholderHintLabel.text(), tab_module.NOT_CONNECTED_HINT)
+        self.assertTrue(t.wifiDeckLabel.isHidden() and t.wifiPcLabel.isHidden())
+
+    def test_the_settings_and_the_flight_box_are_off_with_a_reason(self):
+        t = self.tab
+        self.assertFalse(t.cameraSettingsBox.isEnabled())
+        self.assertEqual(t.cameraSettingsBox.toolTip(), tab_module.SETTINGS_NOT_CONNECTED_TIP)
+        t._update_flight_commander(False)
+        self.assertEqual(t.commanderBox.toolTip(), tab_module.FLIGHT_NOT_CONNECTED_TIP)
+        self.assertFalse(t.commanderTakeOffButton.isEnabled())
+
+    def test_the_stream_button_says_why_it_is_off(self):
+        t = self.tab
+        self.assertFalse(t.streamButton.isEnabled())
+        self.assertEqual(t.streamButton.toolTip(), tab_module.STREAM_NOT_CONNECTED_TIP)
+
+    def test_with_a_crazyflie_the_checklist_is_back(self):
+        t = self.tab
+        t._isConnected = True
+        t._update_camera_status()
+        self.assertFalse(t.wifiDeckLabel.isHidden())
+        self.assertEqual(t.videoPlaceholderTitleLabel.text(), 'Camera Not Ready:')
+        self.assertEqual(t.videoPlaceholderHintLabel.text(), tab_module.WIFI_SETUP_HINT)
+
+    def test_the_settings_come_on_when_a_deck_answers_and_go_off_with_the_crazyflie(self):
+        t = self.tab
+        t._isConnected = True
+        t._camera_deck_availability_changed(True)
+        self.assertTrue(t.cameraSettingsBox.isEnabled())
+        self.assertEqual(t.cameraSettingsBox.toolTip(), '')
+        t._camera_deck_availability_changed(False)
+        self.assertEqual(t.cameraSettingsBox.toolTip(), tab_module.SETTINGS_NO_DECK_TIP)
+        t._isConnected = False
+        t._camera_deck_availability_changed(False)
+        self.assertEqual(t.cameraSettingsBox.toolTip(), tab_module.SETTINGS_NOT_CONNECTED_TIP)
+
+    def test_a_video_that_runs_can_be_stopped_without_a_crazyflie(self):
+        t = self.tab
+        t._streaming = True
+        t._update_stream_button()
+        self.assertTrue(t.streamButton.isEnabled())

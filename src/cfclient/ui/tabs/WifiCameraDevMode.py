@@ -49,7 +49,6 @@ class WifiCameraDevPanel(QWidget):
         self._signal.setValue(-50)
         self._signal_label = QLabel()
 
-        self._stream = QCheckBox('Stream button enabled')
         self._streaming = QCheckBox('Streaming (enables Record button)')
         self._recording = QCheckBox('Recording (only while streaming)')
         self._recording.setEnabled(False)
@@ -66,7 +65,6 @@ class WifiCameraDevPanel(QWidget):
         form.addRow('Own network', self._own_ssid)
         form.addRow(self._signal_valid)
         form.addRow(self._signal_label, self._signal)
-        form.addRow(self._stream)
         form.addRow(self._streaming)
         form.addRow(self._recording)
         form.addRow(self._flight)
@@ -94,6 +92,10 @@ class WifiCameraDevPanel(QWidget):
         self._deck_wifi_channel.setRange(0, 13)
         self._deck_wifi_channel.setSpecialValueText('none')
         self._fake_scan = QPushButton('Fake network scan')
+        self._stream_host = QLineEdit()
+        self._stream_host.setPlaceholderText('empty: look for the deck on the network')
+        self._fake_deck_rows = QPushButton('Fake camera deck, exposure in rows')
+        self._fake_deck_us = QPushButton('Fake camera deck, exposure in us')
         channel_form = QFormLayout()
         channel_form.addRow('Radio channel', self._radio_channel)
         channel_form.addRow('Radio speed', self._radio_speed)
@@ -108,6 +110,14 @@ class WifiCameraDevPanel(QWidget):
         layout.addLayout(dialog_buttons)
         layout.addLayout(channel_form)
         layout.addWidget(self._fake_scan)
+        layout.addWidget(QLabel('Video stream: host or address of the camera deck for the Stream button'))
+        layout.addWidget(self._stream_host)
+        self._stream_host.textChanged.connect(lambda text: setattr(self._tab, '_stream_host', text.strip() or None))
+        layout.addWidget(QLabel('Camera settings: use a fake deck that follows the firmware rules'))
+        layout.addWidget(self._fake_deck_rows)
+        layout.addWidget(self._fake_deck_us)
+        self._fake_deck_rows.clicked.connect(lambda: self._use_fake_deck(True))
+        self._fake_deck_us.clicked.connect(lambda: self._use_fake_deck(False))
         self._radio_channel.valueChanged.connect(self._apply_channels)
         self._radio_speed.currentIndexChanged.connect(self._apply_channels)
         self._deck_wifi_channel.valueChanged.connect(self._apply_channels)
@@ -119,7 +129,7 @@ class WifiCameraDevPanel(QWidget):
         self._result_failed.clicked.connect(
             lambda: self._dialog and self._dialog.set_setup_result(False, 'wrong password'))
 
-        for box in (self._deck, self._pc, self._signal_valid, self._stream, self._flight):
+        for box in (self._deck, self._pc, self._signal_valid, self._flight):
             box.toggled.connect(self._apply)
         self._ssid.textChanged.connect(self._apply)
         self._own_ssid.textChanged.connect(self._apply)
@@ -131,10 +141,21 @@ class WifiCameraDevPanel(QWidget):
 
         self._apply()
 
+    def _use_fake_deck(self, exposure_rows):
+        from cfclient.utils.camera_deck import CameraDeck
+        from cfclient.utils.camera_deck_fake import FakeCameraEndpoint
+        self._tab._deck_controller.attach(CameraDeck(FakeCameraEndpoint(exposure_rows=exposure_rows)))
+
     def _show_dialog(self):
         from cfclient.ui.dialogs.wifi_dialog import WifiCameraDialog
         if self._dialog is None:
-            self._dialog = WifiCameraDialog(self._tab._helper)
+            from cfclient.utils.camera_deck_fake import FakeCameraEndpoint, FakeWifi
+            from cfclient.utils.camera_wifi import CameraWifi
+            # The dialog scans and joins with a fake deck, which keeps its state between the clicks. Joining
+            # "QuatroGansos" works with the password "correct-password", the other networks work like that too.
+            endpoint = FakeCameraEndpoint()
+            wifi = CameraWifi(FakeWifi(endpoint, scan_seconds=1.0, join_seconds=1.5), endpoint)
+            self._dialog = WifiCameraDialog(self._tab._helper, wifi_factory=lambda: wifi)
         self._apply_link()
         self._dialog.show()
 
@@ -161,7 +182,6 @@ class WifiCameraDevPanel(QWidget):
         else:
             tab.set_signal_strength(None)
 
-        tab.streamButton.setEnabled(self._stream.isChecked())
         tab._set_commander_enabled(self._flight.isChecked())
 
     def _apply_streaming(self, streaming):

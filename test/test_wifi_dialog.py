@@ -1,0 +1,288 @@
+"""
+Tests of the scan, connect and disconnect in the Wifi dialog, with a fake camera deck. Run with:
+uv run python -m unittest discover test
+"""
+
+import logging
+import os
+import time
+import unittest
+from unittest.mock import MagicMock
+
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+
+from PyQt6.QtWidgets import QApplication, QPushButton  # noqa: E402
+
+from cfclient.utils import camera_wifi  # noqa: E402
+
+if not camera_wifi.WIFI_API_AVAILABLE:
+    raise unittest.SkipTest('cflib without cf.wifi')
+
+from cflib.crazyflie.wifi import WifiState  # noqa: E402
+
+from cfclient.ui.dialogs.wifi_dialog import WifiCameraDialog, networks_from_scan  # noqa: E402
+from cfclient.utils.camera_deck_fake import FakeCameraEndpoint, FakeWifi  # noqa: E402
+from cfclient.utils.camera_wifi import AccessPoint, CameraWifi  # noqa: E402
+
+app = QApplication.instance() or QApplication([])
+
+
+def ap(ssid, rssi, channel=1, security=3):
+    return AccessPoint(ssid, rssi, channel, security, bytes(6))
+
+
+def wait_for(condition, seconds=3.0):
+    end = time.time() + seconds
+    while time.time() < end:
+        app.processEvents()
+        if condition():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+class NetworksFromScanTest(unittest.TestCase):
+    def test_one_network_per_name_with_the_strongest_access_point(self):
+        found = networks_from_scan([ap('Home', -76, 8), ap('Office', -50, 1, 0), ap('Home', -26, 6)])
+        self.assertEqual(found, [('Home', 6, -26, 3), ('Office', 1, -50, 0)])
+
+    def test_hidden_networks_are_left_out(self):
+        self.assertEqual(networks_from_scan([ap('', -20), ap('Home', -60)]), [('Home', 1, -60, 3)])
+
+    def test_nothing_found(self):
+        self.assertEqual(networks_from_scan([]), [])
+
+
+class ScanButtonTest(unittest.TestCase):
+    def dialog(self, link='usb://0', **wifi_arguments):
+        helper = MagicMock()
+        helper.cf.link_uri = link
+        helper.cf.is_connected.return_value = True
+        endpoint = FakeCameraEndpoint()
+        self.fake = FakeWifi(endpoint, **wifi_arguments)
+        self.endpoint = endpoint
+        wifi = CameraWifi(self.fake, endpoint)
+        dialog = WifiCameraDialog(helper, wifi_factory=lambda: wifi)
+        dialog.set_link(link)
+        return dialog
+
+    def names(self, dialog):
+        return [b.text() for b in dialog.findChildren(QPushButton) if '(' in b.text()]
+
+    def test_scan_shows_the_networks(self):
+        dialog = self.dialog(scan_seconds=0.2)
+        dialog.scanButton.click()
+        self.assertFalse(dialog.scanButton.isEnabled())
+        self.assertEqual(dialog.scanButton.text(), 'Scanning...')
+        dialog.scanButton.click()                     # a second click does nothing
+        self.assertTrue(wait_for(lambda: dialog.scanButton.isEnabled()))
+        self.assertEqual(dialog.scanButton.text(), 'Scan for Networks')
+        self.assertEqual(self.names(dialog), ['QuatroGansos  (channel 8, -26 dBm)',
+                                              'DIRECT-UpC48x Series  (channel 11, -51 dBm)',
+                                              'Guest  (channel 1, -80 dBm, open)'])
+
+    def test_a_failed_scan_says_so(self):
+        dialog = self.dialog(scan_fails=True)
+        dialog.scanButton.click()
+        self.assertTrue(wait_for(lambda: dialog.scanButton.isEnabled()))
+        self.assertIn('did not work', dialog.statusHintLabel.text())
+        self.assertEqual(self.names(dialog), [])
+
+    def test_no_networks(self):
+        dialog = self.dialog(access_points=[])
+        dialog.scanButton.click()
+        self.assertTrue(wait_for(lambda: dialog.scanButton.isEnabled()))
+        self.assertEqual(dialog.statusHintLabel.text(), 'No networks found.')
+
+    def scanned(self, access_points):
+        dialog = self.dialog(scan_seconds=0.05, access_points=access_points)
+        dialog.show()
+        dialog.scanButton.click()
+        self.assertTrue(wait_for(lambda: dialog.scanButton.isEnabled()))
+        app.processEvents()
+        return dialog
+
+    def pick(self, dialog, name):
+        next(b for b in dialog.findChildren(QPushButton) if b.text().startswith(name)).click()
+
+    def test_long_names_do_not_make_the_dialog_wider(self):
+        short = self.scanned([('Home', -40, 1, 3, '00:00:00:00:00:01')])
+        long_name = 'A very long name of a network' * 1
+        wide = self.scanned([(long_name + ' ' + 'x' * 10, -40, 1, 3, '00:00:00:00:00:02')])
+        self.assertEqual(wide.width(), short.width())
+        button = next(b for b in wide.findChildren(QPushButton) if 'very long' in b.text())
+        self.assertLessEqual(button.width(), wide.width())
+        self.assertIn('very long', button.toolTip())            # the whole name is in the tooltip
+
+    def test_a_long_list_is_scrolled_not_stretched(self):
+        many = [('Network %02d' % n, -40 - n, 1 + n % 11, 3, '00:00:00:00:00:%02x' % n) for n in range(40)]
+        dialog = self.scanned(many)
+        few = self.scanned(many[:3])
+        from cfclient.ui.dialogs import wifi_dialog
+        row = dialog.findChildren(QPushButton)[-1].sizeHint().height()
+        self.assertLessEqual(dialog.scanResultsScroll.height(), wifi_dialog.SCAN_VISIBLE_ROWS * (row + 2))
+        self.assertGreater(dialog.height(), few.height())
+        self.assertLess(dialog.height() - few.height(), 4 * (row + 2))
+        self.assertEqual(dialog.width(), few.width())
+
+    def test_an_open_network_needs_no_password(self):
+        dialog = self.scanned([('Cafe', -40, 1, 0, '00:00:00:00:00:01'), ('Home', -50, 6, 3, '00:00:00:00:00:02')])
+        dialog.passwordEdit.setText('left over')
+        self.pick(dialog, 'Cafe')
+        self.assertFalse(dialog.passwordEdit.isEnabled())
+        self.assertEqual(dialog.passwordEdit.text(), '')
+        self.assertTrue(dialog.connectButton.isEnabled())
+        self.pick(dialog, 'Home')
+        self.assertTrue(dialog.passwordEdit.isEnabled())
+        self.pick(dialog, 'Cafe')
+        dialog.networkNameEdit.setText('Typed by hand')             # not known to be open any more
+        self.assertTrue(dialog.passwordEdit.isEnabled())
+
+    def test_networks_the_deck_may_not_join_get_a_hint(self):
+        dialog = self.scanned([('Work', -40, 1, 5, '00:00:00:00:00:01'), ('Old', -50, 6, 1, '00:00:00:00:00:02'),
+                               ('Home', -60, 11, 3, '00:00:00:00:00:03')])
+        self.pick(dialog, 'Work')
+        self.assertIn('Enterprise', dialog.joinSecurityHintLabel.text())
+        self.pick(dialog, 'Old')
+        self.assertIn('WEP', dialog.joinSecurityHintLabel.text())
+        self.pick(dialog, 'Home')
+        self.assertEqual(dialog.joinSecurityHintLabel.text(), '')
+        names = [b.text() for b in dialog.findChildren(QPushButton) if '(' in b.text()]
+        self.assertIn('Work  (channel 1, -40 dBm, enterprise)', names)
+        self.assertIn('Old  (channel 6, -50 dBm, WEP)', names)
+
+    def test_picking_a_network_fills_in_the_name(self):
+        dialog = self.dialog(scan_seconds=0.1)
+        dialog.scanButton.click()
+        self.assertTrue(wait_for(lambda: dialog.scanButton.isEnabled()))
+        next(b for b in dialog.findChildren(QPushButton) if b.text().startswith('Guest')).click()
+        self.assertEqual(dialog.networkNameEdit.text(), 'Guest')
+
+
+class JoinTest(unittest.TestCase):
+    PASSWORD = FakeWifi.PASSWORD
+
+    def dialog(self, link='usb://0', **wifi_arguments):
+        return ScanButtonTest.dialog(self, link, scan_seconds=0.02, join_seconds=0.3, **wifi_arguments)
+
+    def scanned(self, **wifi_arguments):
+        dialog = self.dialog(**wifi_arguments)
+        dialog.show()
+        dialog.scanButton.click()
+        self.assertTrue(wait_for(lambda: dialog.scanButton.isEnabled()))
+        return dialog
+
+    def pick(self, dialog, name):
+        next(b for b in dialog.findChildren(QPushButton) if b.text().startswith(name)).click()
+
+    def joined(self, dialog):
+        return wait_for(lambda: 'joined' in dialog.statusHintLabel.text())
+
+    def test_connecting_needs_a_password_of_the_right_length(self):
+        dialog = self.scanned()
+        self.pick(dialog, 'QuatroGansos')
+        self.assertFalse(dialog.connectButton.isEnabled())
+        dialog.passwordEdit.setText('short')
+        self.assertFalse(dialog.connectButton.isEnabled())
+        dialog.passwordEdit.setText(self.PASSWORD)
+        self.assertTrue(dialog.connectButton.isEnabled())
+        dialog.passwordEdit.setText('x' * 64)
+        self.assertFalse(dialog.connectButton.isEnabled())
+
+    def test_connecting_joins_the_network_and_shows_where(self):
+        dialog = self.scanned()
+        self.pick(dialog, 'QuatroGansos')
+        dialog.passwordEdit.setText(self.PASSWORD)
+        dialog.connectButton.click()
+        # while it goes on: the password is gone, nothing else can be started
+        self.assertEqual(dialog.passwordEdit.text(), '')
+        self.assertIn('Connecting to "QuatroGansos"', dialog.statusHintLabel.text())
+        for button in (dialog.connectButton, dialog.scanButton):
+            self.assertFalse(button.isEnabled())
+        self.assertTrue(self.joined(dialog))
+        self.assertIn('192.168.68.126', dialog.statusHintLabel.text())
+        self.assertEqual(dialog.statusLabel.text(), 'Connected to QuatroGansos')
+        self.assertFalse(dialog.disconnectButton.isHidden())
+        self.assertTrue(dialog.scanButton.isEnabled())
+        self.assertEqual(self.fake.calls[-2:], [('set_credentials', 'QuatroGansos'), ('connect',)])
+
+    def test_an_open_network_is_joined_without_a_password(self):
+        dialog = self.scanned()
+        self.pick(dialog, 'Guest')
+        self.assertTrue(dialog.connectButton.isEnabled())
+        dialog.connectButton.click()
+        self.assertTrue(self.joined(dialog))
+
+    def test_the_wrong_password_says_so_and_is_not_kept(self):
+        dialog = self.scanned()
+        self.pick(dialog, 'QuatroGansos')
+        dialog.passwordEdit.setText('not-the-password')
+        dialog.connectButton.click()
+        self.assertTrue(wait_for(lambda: 'Could not connect' in dialog.statusHintLabel.text()))
+        self.assertIn('did not accept the password', dialog.statusHintLabel.text())
+        self.assertNotIn('not-the-password', dialog.statusHintLabel.text())
+        self.assertEqual(dialog.passwordEdit.text(), '')
+        self.assertEqual(dialog.statusLabel.text(), 'Not Connected')
+        self.assertTrue(dialog.disconnectButton.isHidden())
+        self.assertTrue(dialog.scanButton.isEnabled())
+
+    def test_a_network_that_is_not_there(self):
+        dialog = self.scanned()
+        dialog.networkNameEdit.setText('Nowhere')
+        dialog.connectButton.click()
+        self.assertTrue(wait_for(lambda: 'not found' in dialog.statusHintLabel.text()))
+
+    def test_the_password_is_never_logged(self):
+        records = []
+
+        class Collect(logging.Handler):
+            def emit(self, record):
+                records.append(record.getMessage() + ' ' + str(record.args))
+
+        handler = Collect(logging.DEBUG)
+        root = logging.getLogger()
+        old_level = root.level
+        root.addHandler(handler)
+        root.setLevel(logging.DEBUG)
+        try:
+            dialog = self.scanned()
+            self.pick(dialog, 'QuatroGansos')
+            dialog.passwordEdit.setText(self.PASSWORD)
+            dialog.connectButton.click()
+            self.assertTrue(self.joined(dialog))
+        finally:
+            root.removeHandler(handler)
+            root.setLevel(old_level)
+        self.assertTrue(records)
+        self.assertFalse([r for r in records if self.PASSWORD in r])
+
+    def test_disconnecting_leaves_the_network(self):
+        dialog = self.scanned()
+        self.pick(dialog, 'QuatroGansos')
+        dialog.passwordEdit.setText(self.PASSWORD)
+        dialog.connectButton.click()
+        self.assertTrue(self.joined(dialog))
+        dialog.disconnectButton.click()
+        self.assertTrue(wait_for(lambda: 'left the network' in dialog.statusHintLabel.text()))
+        self.assertEqual(dialog.statusLabel.text(), 'Not Connected')
+        self.assertTrue(dialog.disconnectButton.isHidden())
+        self.assertEqual(self.fake.state(), WifiState.DISCONNECTED)
+
+    def test_a_deck_that_is_already_on_a_network_shows_it(self):
+        helper_dialog = self.dialog(join_state=WifiState.GOT_IP)
+        self.endpoint._state['wifi.ssid'] = b'QuatroGansos'
+        helper_dialog.set_link('usb://0')
+        self.assertTrue(wait_for(lambda: helper_dialog.statusLabel.text() == 'Connected to QuatroGansos'))
+        self.assertFalse(helper_dialog.disconnectButton.isHidden())
+
+    def test_creating_a_network_is_not_possible_yet(self):
+        dialog = self.dialog()
+        dialog.createNameEdit.setText('MyDeck')
+        dialog.createPasswordEdit.setText('longenough')
+        dialog._on_create_clicked()
+        self.assertIn('cannot create a network yet', dialog.statusHintLabel.text())
+        self.assertEqual(dialog.createPasswordEdit.text(), '')
+
+
+if __name__ == '__main__':
+    unittest.main()

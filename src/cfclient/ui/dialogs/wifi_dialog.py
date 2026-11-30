@@ -31,17 +31,21 @@ The WiFi camera dialog is used to connect to and control WiFi cameras.
 
 import logging
 import os
+import threading
 from enum import Enum
 
 from PyQt6 import QtWidgets, uic
-from PyQt6.QtCore import QEvent, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QIcon
-from PyQt6.QtWidgets import QApplication, QPushButton
+from PyQt6.QtWidgets import (QApplication, QPushButton, QSizePolicy, QStyle, QStyleOptionButton,
+                             QStylePainter)
 
 import cfclient
 from cflib.crazyflie.mem import MemoryElement
 from cfclient.ui.widgets.segmented_control import Segment, SegmentedControl
 from cfclient.utils import radio_wifi_channels as channels
+from cfclient.utils.camera_deck import CameraDeckError
+from cfclient.utils.camera_wifi import CameraWifi, security_name
 from cfclient.utils.wifi_mode import WifiMode
 
 __author__ = 'Bitcraze AB'
@@ -76,7 +80,13 @@ LINK_BANNER_TEXTS = {
                     'disconnect and connect to the Crazyflie over USB instead.',
     LinkKind.OTHER: 'To change the Wifi settings, connect to the Crazyflie over USB instead.',
 }
-SENDING_HINT = 'Sending the Wifi settings over USB...'
+CONNECTING_HINT = 'Connecting to "%s"... this can take up to half a minute.'
+# The address is what this computer can reach the deck on
+JOINED_HINT = ('The camera deck joined "%s" and has the address %s. You can now connect to the Crazyflie over '
+               'radio again.')
+LEFT_HINT = 'The camera deck left the network.'
+JOIN_FAILED_HINT = 'Could not connect: %s'
+NOT_AVAILABLE_HINT = 'The camera deck cannot create a network yet, this needs a newer firmware.'
 SETUP_DONE_HINT = 'The Wifi settings are saved. You can now connect to the Crazyflie over radio again.'
 # The computer has to join the deck's own network too, which only it can do
 SETUP_CREATED_HINT = ('The network "%s" is created. Connect this computer to it in the Wifi settings of your '
@@ -103,6 +113,73 @@ MODE_DESCRIPTIONS = [
 CHANNELS = channels.WIFI_CHANNELS_ALLOWED
 DEFAULT_CHANNEL = 6
 PASSWORD_MIN_LENGTH = 8
+PASSWORD_MAX_LENGTH = 63
+
+SCAN_TEXT = 'Scan for Networks'
+SCANNING_TEXT = 'Scanning...'
+# How many of the networks of a scan are in view, the others are scrolled to, so that a long list does not make the
+# dialog taller than the screen
+SCAN_VISIBLE_ROWS = 6
+NETWORK_BUTTON_PADDING = 12
+# The shortest the name of a network is cut to before the rest is cut instead
+NETWORK_NAME_MIN_WIDTH = 60
+
+# The security types of a scan, from camera_deck.py. The camera deck takes open, WPA, WPA2 and WPA3 networks, normally
+# detected from the network (S79 of the settings reference), and the others are not mentioned.
+SECURITY_OPEN = 0
+SECURITY_WEP = 1
+SECURITY_ENTERPRISE = 5
+SECURITY_NOTES = {SECURITY_OPEN: 'open', SECURITY_WEP: 'WEP', SECURITY_ENTERPRISE: 'enterprise'}
+SECURITY_HINTS = {
+    SECURITY_WEP: 'This network uses WEP, an old and weak kind of security. The camera deck may not be able to '
+                  'join it.',
+    SECURITY_ENTERPRISE: 'This network asks for a user name and a password (WPA-Enterprise). The camera deck may '
+                         'not be able to join it.',
+}
+
+
+class _NetworkButton(QPushButton):
+    """A network of a scan. The name is cut with ... when there is no room, so that a long name does not make the
+    dialog wider, and the rest of the text stays. The whole text is in the tooltip."""
+
+    def __init__(self, name, note):
+        super().__init__('%s  (%s)' % (name, note) if note else name)
+        self._name = name
+        self._note = '  (%s)' % note if note else ''
+        self.setToolTip(self.text())
+        # The width is what the layout gives, not what the text wants
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+
+    def sizeHint(self):
+        return QSize(0, super().sizeHint().height())
+
+    def minimumSizeHint(self):
+        return QSize(0, super().minimumSizeHint().height())
+
+    def paintEvent(self, event):
+        painter = QStylePainter(self)
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        metrics = self.fontMetrics()
+        room = self.width() - 2 * NETWORK_BUTTON_PADDING
+        name_room = room - metrics.horizontalAdvance(self._note)
+        if name_room < NETWORK_NAME_MIN_WIDTH:
+            option.text = metrics.elidedText(self.text(), Qt.TextElideMode.ElideRight, room)
+        else:
+            option.text = metrics.elidedText(self._name, Qt.TextElideMode.ElideRight, name_room) + self._note
+        painter.drawControl(QStyle.ControlElement.CE_PushButton, option)
+
+
+def networks_from_scan(access_points):
+    """One network per name from the access points of a scan, a list of (name, channel, signal, security). A network
+    can have several access points: the strongest one is shown. Hidden networks, which have no name, are left out as
+    there is nothing to pick them by."""
+    best = {}
+    for ap in sorted(access_points, key=lambda ap: ap.rssi, reverse=True):
+        if ap.ssid and ap.ssid not in best:
+            best[ap.ssid] = (ap.ssid, ap.channel, ap.rssi, ap.security)
+    return list(best.values())
+
 
 wifi_camera_dialog_class = uic.loadUiType(cfclient.module_path +
                                           "/ui/dialogs/wifi_dialog.ui")[0]
@@ -114,12 +191,21 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
     _link_connected_signal = pyqtSignal(str)
     _link_disconnected_signal = pyqtSignal(str)
     _radio_settings_signal = pyqtSignal(int, int)
+    _scan_finished_signal = pyqtSignal(object, str)
+    _join_finished_signal = pyqtSignal(object, str)
+    _leave_finished_signal = pyqtSignal(object, str)
+    _status_read_signal = pyqtSignal(object, str)
 
-    def __init__(self, helper, *args):
+    def __init__(self, helper, *args, wifi_factory=None):
         super(WifiCameraDialog, self).__init__(*args)
         self.setupUi(self)
 
         self._helper = helper
+        # Gives the Wifi of the camera deck to scan and join with, the one of the Crazyflie if it is not told. These
+        # calls block, so they are made from a thread.
+        self._wifi_factory = wifi_factory or (lambda: CameraWifi.from_crazyflie(self._helper.cf))
+        self._scanning = False
+        self._joining = False
         self._link_kind = LinkKind.NONE
         # The radio channel and speed of the Crazyflie, None until they have been read
         self._radio_channel = None
@@ -127,7 +213,7 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
         # The Wifi channel of the network the deck is on, and of the network picked from the scan
         self._deck_wifi_channel = None
         self._scan_networks = []
-        self._selected_network = (None, None)
+        self._selected_network = (None, None, None)     # name, channel and security of the one picked from a scan
         # What was last sent to the deck, to say what to do next when it has worked
         self._last_setup = None
 
@@ -158,6 +244,8 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
         self.scanButton.clicked.connect(self._on_scan_clicked)
         self.connectButton.clicked.connect(self._on_connect_clicked)
         self.networkNameEdit.textChanged.connect(self._update_connect_button)
+        self.passwordEdit.textChanged.connect(self._update_connect_button)
+        self.disconnectButton.clicked.connect(self._on_disconnect_clicked)
         self.networkNameEdit.textChanged.connect(self._on_network_name_edited)
 
         self.createButton.clicked.connect(self._on_create_clicked)
@@ -177,6 +265,10 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
         self._helper.cf.connected.add_callback(self._link_connected_signal.emit)
         self._helper.cf.disconnected.add_callback(self._link_disconnected_signal.emit)
         self._radio_settings_signal.connect(self.set_radio_settings)
+        self._scan_finished_signal.connect(self._on_scan_finished)
+        self._join_finished_signal.connect(self._on_join_finished)
+        self._leave_finished_signal.connect(self._on_leave_finished)
+        self._status_read_signal.connect(self._on_status_read)
         self.set_link(self._current_link_uri())
         self._update_channel_guidance()
 
@@ -185,6 +277,7 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
         palette = QApplication.palette()
         window = palette.window().color()
         highlight = palette.highlight().color()
+
         def tinted(amount):
             return QColor(*(round(w * (1 - amount) + h * amount)
                             for w, h in ((window.red(), highlight.red()), (window.green(), highlight.green()),
@@ -220,6 +313,10 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
         usb = kind == LinkKind.USB
         if usb:
             self._read_radio_settings()
+        if kind == LinkKind.NONE:
+            self._show_status(None)
+        else:
+            self._read_status()
         self.linkBanner.setVisible(not usb)
         if not usb:
             self.linkBannerLabel.setText(LINK_BANNER_TEXTS[kind])
@@ -283,11 +380,12 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
         self._fit_size()
 
     def _on_create_clicked(self):
-        # TODO: create the network through the camera lib, over the USB link
+        # TODO: create the network through cf.wifi, when the firmware can
         logger.info('Create network [%s] on channel [%s]', self.createNameEdit.text(),
                     self.createChannelCombo.currentData())
         self._last_setup = ('create', self.createNameEdit.text())
-        self._settings_sent()
+        self._clear_passwords()
+        self._set_hint(NOT_AVAILABLE_HINT)
 
     def _update_create_button(self):
         is_open = self.createSecurityCombo.currentIndex() == 1
@@ -297,20 +395,136 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
         self.createButton.setEnabled(bool(self.createNameEdit.text()) and password_ok)
 
     def _on_scan_clicked(self):
-        # TODO: scan for networks through the camera lib and call set_scan_results()
+        if self._scanning or self._joining:
+            return
         logger.info('Scan for networks clicked')
+        self._scanning = True
+        self.scanButton.setText(SCANNING_TEXT)
+        self._update_busy()
+        self._set_hint('')
+        threading.Thread(target=self._scan, name='wifi-scan', daemon=True).start()
+
+    def _scan(self):
+        """Scan with the camera deck, in a thread as it takes seconds"""
+        try:
+            wifi = self._wifi_factory()
+            if wifi is None:
+                raise CameraDeckError('unavailable', 'No camera deck with Wifi found on this Crazyflie')
+            self._scan_finished_signal.emit(wifi.scan(), '')
+        except CameraDeckError as e:
+            self._scan_finished_signal.emit([], e.message)
+        except Exception:
+            logger.exception('The scan failed')
+            self._scan_finished_signal.emit([], 'The scan failed')
+
+    def _on_scan_finished(self, access_points, error):
+        self._scanning = False
+        self.scanButton.setText(SCAN_TEXT)
+        self._update_busy()
+        if error:
+            self._set_hint('The scan did not work: %s.' % error)
+            return
+        networks = networks_from_scan(access_points)
+        self.set_scan_results(networks)
+        self._set_hint('' if networks else 'No networks found.')
 
     def _on_connect_clicked(self):
-        # TODO: connect to the network through the camera lib, over the USB link
-        # (self.passwordEdit.text() is the password, never log it)
-        logger.info('Connect clicked for network [%s]', self.networkNameEdit.text())
-        self._last_setup = ('join', self.networkNameEdit.text())
-        self._settings_sent()
-
-    def _settings_sent(self):
+        name = self.networkNameEdit.text()
+        password = self.passwordEdit.text()
+        if self._joining or not name:
+            return
+        # Never log the password
+        logger.info('Connect clicked for network [%s]', name)
+        self._last_setup = ('join', name)
         # The password is not kept in the dialog after it has been handed on
         self._clear_passwords()
-        self._set_hint(SENDING_HINT)
+        self._joining = True
+        self._update_busy()
+        self._set_hint(CONNECTING_HINT % name)
+        threading.Thread(target=self._join, args=(name, password), name='wifi-join', daemon=True).start()
+
+    def _join(self, name, password):
+        """Tell the deck the network and join it, in a thread as it takes seconds"""
+        try:
+            wifi = self._wifi_factory()
+            if wifi is None:
+                raise CameraDeckError('unavailable', 'No camera deck with Wifi found on this Crazyflie')
+            self._join_finished_signal.emit(wifi.join(name, password), '')
+        except CameraDeckError as e:
+            self._join_finished_signal.emit(None, e.message)
+        except Exception:
+            logger.exception('Joining the network failed')
+            self._join_finished_signal.emit(None, 'The camera deck could not join the network.')
+
+    def _on_join_finished(self, status, error):
+        self._joining = False
+        self._update_busy()
+        if error:
+            self._set_hint(JOIN_FAILED_HINT % error)
+            return
+        self._show_status(status)
+        name = status.ssid or (self._last_setup or ('', ''))[1]
+        self._set_hint(JOINED_HINT % (name, status.ip))
+
+    def _on_disconnect_clicked(self):
+        self.disconnectButton.setEnabled(False)
+        threading.Thread(target=self._leave, name='wifi-leave', daemon=True).start()
+
+    def _leave(self):
+        try:
+            wifi = self._wifi_factory()
+            if wifi is None:
+                raise CameraDeckError('unavailable', 'No camera deck with Wifi found on this Crazyflie')
+            wifi.leave()
+            self._leave_finished_signal.emit(wifi.status(), '')
+        except CameraDeckError as e:
+            self._leave_finished_signal.emit(None, e.message)
+        except Exception:
+            logger.exception('Leaving the network failed')
+            self._leave_finished_signal.emit(None, 'The camera deck could not leave the network.')
+
+    def _on_leave_finished(self, status, error):
+        self.disconnectButton.setEnabled(True)
+        if error:
+            self._set_hint('Could not disconnect: %s' % error)
+            return
+        self._show_status(status)
+        self._set_hint(LEFT_HINT)
+
+    def _read_status(self):
+        """Ask the deck what its Wifi is doing, in a thread. Nothing is shown if it does not answer."""
+        threading.Thread(target=self._status, name='wifi-status', daemon=True).start()
+
+    def _status(self):
+        try:
+            wifi = self._wifi_factory()
+            if wifi is not None:
+                self._status_read_signal.emit(wifi.status(), '')
+        except CameraDeckError as e:
+            self._status_read_signal.emit(None, e.message)
+        except Exception:
+            logger.debug('Could not read the Wifi of the camera deck', exc_info=True)
+
+    def _on_status_read(self, status, error):
+        if status is not None and not self._joining:
+            self._show_status(status)
+
+    def _show_status(self, status):
+        """Show what the Wifi of the deck is doing, None when it is not known"""
+        state = status.state if status is not None else 'disconnected'
+        if state == 'got_ip':
+            self.set_status('Connected to %s' % (status.ssid or 'a network'), True)
+        elif state in ('connecting', 'connected'):
+            self.set_status('Connecting...')
+        else:
+            self.set_status('Not Connected')
+        self.disconnectButton.setVisible(state in ('got_ip', 'connecting', 'connected'))
+        self._fit_size()
+
+    def _update_busy(self):
+        """The buttons that start something are off while something is going on"""
+        self.scanButton.setEnabled(not self._scanning and not self._joining)
+        self._update_connect_button()
 
     def set_setup_result(self, success, reason=None):
         """Show how setting up the Wifi went. The reason is the one the deck reports for a failure,
@@ -329,20 +543,41 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
         self.statusHintLabel.setVisible(bool(text))
         self._fit_size()
 
-    def _on_scan_result_clicked(self, name, channel=None):
-        self._selected_network = (name, channel)
+    def _on_scan_result_clicked(self, name, channel=None, security=None):
+        self._selected_network = (name, channel, security)
         self.networkNameEdit.setText(name)
-        self.passwordEdit.setFocus()
+        self._update_security_state()
+        self._update_connect_button()
+        if security != SECURITY_OPEN:
+            self.passwordEdit.setFocus()
         self._update_channel_guidance()
+
+    def _update_security_state(self):
+        """The password is not needed for an open network, and some kinds of security the deck may not manage"""
+        security = self._selected_network[2]
+        is_open = security == SECURITY_OPEN
+        if is_open:
+            self.passwordEdit.clear()
+        self.passwordEdit.setEnabled(not is_open)
+        self.passwordLabel.setEnabled(not is_open)
+        self.passwordEdit.setPlaceholderText('No password needed' if is_open else '')
+        self._set_label(self.joinSecurityHintLabel, SECURITY_HINTS.get(security, ''))
 
     def _on_network_name_edited(self, text):
         # The channel is only known for a network picked from the scan, not for one that is typed
         if text != self._selected_network[0]:
-            self._selected_network = (None, None)
+            self._selected_network = (None, None, None)
+            self._update_security_state()
             self._update_channel_guidance()
+            self._update_connect_button()
 
-    def _update_connect_button(self):
-        self.connectButton.setEnabled(bool(self.networkNameEdit.text()))
+    def _update_connect_button(self, *_):
+        """A network needs a name, and a password of the right length unless it is open (or not known to be secured,
+        as for a name that was typed). The deck only accepts 8 to 63 characters."""
+        password = self.passwordEdit.text()
+        secured = self._selected_network[2] not in (None, SECURITY_OPEN)
+        password_ok = (not password and not secured) or PASSWORD_MIN_LENGTH <= len(password) <= PASSWORD_MAX_LENGTH
+        self.connectButton.setEnabled(bool(self.networkNameEdit.text()) and password_ok and not self._joining)
 
     def set_status(self, text, connected=False):
         self.statusLabel.setText(text)
@@ -351,8 +586,13 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
             QIcon(os.path.join(ICON_PATH, icon)).pixmap(STATUS_ICON_SIZE, STATUS_ICON_SIZE))
 
     def set_scan_results(self, networks):
-        """Show the networks found by a scan, as names or as (name, wifi channel) pairs"""
-        self._scan_networks = [network if isinstance(network, tuple) else (network, None) for network in networks]
+        """Show the networks found by a scan, as names, or tuples of (name, wifi channel, signal in dBm, security)
+        of which the last ones can be left out"""
+        self._scan_networks = []
+        for network in networks:
+            name, channel, rssi, security = ((network if isinstance(network, tuple) else (network,)) +
+                                             (None, None, None))[:4]
+            self._scan_networks.append((name, channel, rssi, security))
         self._update_scan_buttons()
 
     def _update_scan_buttons(self):
@@ -363,16 +603,34 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
             if widget:
                 widget.setParent(None)
                 widget.deleteLater()
-        for name, channel in self._scan_networks:
-            text = name
+        buttons = []
+        for name, channel, rssi, security in self._scan_networks:
+            notes = []
             if channel is not None:
-                note = 'channel %d' % channel
-                if self._conflicts_with_radio(channel):
-                    note += ', may overlap radio'
-                text = '%s  (%s)' % (name, note)
-            button = QPushButton(text)
-            button.clicked.connect(lambda checked=False, n=name, c=channel: self._on_scan_result_clicked(n, c))
+                notes.append('channel %d' % channel)
+            if rssi is not None:
+                notes.append('%d dBm' % rssi)
+            if security in SECURITY_NOTES:
+                notes.append(SECURITY_NOTES[security])
+            if channel is not None and self._conflicts_with_radio(channel):
+                notes.append('may overlap radio')
+            button = _NetworkButton(name, ', '.join(notes))
+            if security is not None:
+                button.setToolTip('%s, %s' % (button.toolTip(), security_name(security)))
+            button.clicked.connect(lambda checked=False, n=name, c=channel, sec=security:
+                                   self._on_scan_result_clicked(n, c, sec))
             layout.addWidget(button)
+            buttons.append(button)
+        self._size_scan_list(buttons)
+
+    def _size_scan_list(self, buttons):
+        """Room for a few networks, the rest of a long list is scrolled to"""
+        scroll = self.scanResultsScroll
+        scroll.setVisible(bool(buttons))
+        if buttons:
+            rows = min(len(buttons), SCAN_VISIBLE_ROWS)
+            row = buttons[0].sizeHint().height()
+            scroll.setFixedHeight(rows * row + (rows - 1) * self.scanResultsLayout.spacing())
 
     # ---- Radio and Wifi channels --------------------------------------------------------------------
     # The radio of the Crazyflie and the Wifi of the deck are both on 2.4 GHz, so their channels have to
@@ -470,7 +728,7 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
 
         # Join: the network decides the channel, so it is the radio channel that can be changed. Only said
         # for a conflict, the networks in the scan list that may overlap are marked
-        name, network_channel = self._selected_network
+        name, network_channel, _ = self._selected_network
         text = ''
         if network_channel is not None and self._conflicts_with_radio(network_channel):
             text = 'Wifi channel %d may overlap %s. Recommended radio channels: %s (change in Configure 2.x).%s' % (

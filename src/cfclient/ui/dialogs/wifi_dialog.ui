@@ -64,9 +64,21 @@
        </layout>
       </item>
       <item>
-       <layout class="QVBoxLayout" name="scanResultsLayout">
-        <property name="spacing"><number>2</number></property>
-       </layout>
+       <widget class="QScrollArea" name="scanResultsScroll">
+        <property name="visible"><bool>false</bool></property>
+        <property name="frameShape"><enum>QFrame::Shape::NoFrame</enum></property>
+        <property name="horizontalScrollBarPolicy"><enum>Qt::ScrollBarPolicy::ScrollBarAlwaysOff</enum></property>
+        <property name="widgetResizable"><bool>true</bool></property>
+        <widget class="QWidget" name="scanResultsContent">
+         <layout class="QVBoxLayout" name="scanResultsLayout">
+          <property name="spacing"><number>2</number></property>
+          <property name="leftMargin"><number>0</number></property>
+          <property name="topMargin"><number>0</number></property>
+          <property name="rightMargin"><number>0</number></property>
+          <property name="bottomMargin"><number>0</number></property>
+         </layout>
+        </widget>
+       </widget>
       </item>
       <item>
        <widget class="QLabel" name="findHeadingLabel">
@@ -97,6 +109,11 @@
          </widget>
         </item>
        </layout>
+      </item>
+      <item>
+       <widget class="QLabel" name="joinSecurityHintLabel">
+        <property name="wordWrap"><bool>true</bool></property>
+       </widget>
       </item>
       <item>
        <widget class="QLabel" name="joinChannelHintLabel">
@@ -253,6 +270,13 @@
           <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
           <property name="sizeHint" stdset="0"><size><width>40</width><height>20</height></size></property>
          </spacer>
+        </item>
+        <item>
+         <widget class="QPushButton" name="disconnectButton">
+          <property name="visible"><bool>false</bool></property>
+          <property name="toolTip"><string>The camera deck stays on the network, and joins it again if the connection is lost, until it is powered off or told to leave.</string></property>
+          <property name="text"><string>Disconnect</string></property>
+         </widget>
         </item>
        </layout>
       </item>
