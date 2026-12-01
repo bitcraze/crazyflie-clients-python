@@ -273,6 +273,11 @@ class MainUI(QtWidgets.QMainWindow, main_window_class):
                                                               self.toolboxes_menu_item,
                                                               self.tab_widget)
         self.read_tab_toolbox_config(self.loaded_tab_toolboxes)
+        # A tab can ask for the Wifi dialog of the camera deck, as the menu does
+        for tab_toolbox in self.loaded_tab_toolboxes.values():
+            request = getattr(tab_toolbox, 'wifiSettingsRequested', None)
+            if request is not None:
+                request.connect(self._show_wifi_camera_dialog)
 
         # References to all the device sub-menus in the "Input device" menu
         self._all_role_menus = ()
@@ -321,6 +326,11 @@ class MainUI(QtWidgets.QMainWindow, main_window_class):
 
         # We only want to warn about USB permission once
         self._permission_warned = False
+
+    def _show_wifi_camera_dialog(self):
+        self._wifi_camera_dialog.show()
+        self._wifi_camera_dialog.raise_()
+        self._wifi_camera_dialog.activateWindow()
 
     def create_tab_toolboxes(self, tabs_menu_item, toolboxes_menu_item, tab_widget):
         loaded_tab_toolboxes = {}

@@ -39,9 +39,9 @@ from enum import Enum
 
 from PyQt6 import uic
 from PyQt6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPixmap
+from PyQt6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPalette, QPixmap
 from PyQt6.QtNetwork import QAbstractSocket, QNetworkInterface
-from PyQt6.QtWidgets import QAbstractButton, QApplication, QMenu, QMessageBox
+from PyQt6.QtWidgets import QAbstractButton, QApplication, QInputDialog, QMessageBox, QPushButton
 
 import cfclient
 
@@ -53,7 +53,7 @@ from cfclient.utils.wifi_mode import WifiMode
 
 from cfclient.ui.tab_toolbox import TabToolbox
 from cfclient.ui.camera_deck_controller import CameraDeckController
-from cfclient.ui.camera_stream_controller import CameraStreamController
+from cfclient.ui.camera_stream_controller import NO_ANSWER_MESSAGE, CameraStreamController
 from cfclient.ui.widgets.camera_settings import CameraSettingsPanel
 from cfclient.ui.widgets.video_widget import VideoWidget
 from cfclient.utils.camera_recorder import next_recording_path
@@ -77,6 +77,8 @@ COLOR_STREAM = '#5CC059'
 COLOR_CAMERA = '#CCCCCC'
 COLOR_ICON_ENABLED = '#202020'
 COLOR_ICON_DISABLED = '#B4B4B4'
+# A window color with less lightness than this (of 255) is a dark theme
+DARK_THEME_LIGHTNESS = 128
 TINT_OPACITY = 0.15
 RECORDING_DIM_OPACITY = TINT_OPACITY
 RECORDING_BLINK_MS = 500
@@ -102,7 +104,11 @@ SETTINGS_NOT_CONNECTED_TIP = 'Connect to a Crazyflie with a camera deck to chang
 SETTINGS_NO_DECK_TIP = 'No camera deck answers on this Crazyflie, so the settings cannot be changed.'
 FLIGHT_NOT_CONNECTED_TIP = 'Connect to a Crazyflie to use Command Based Flight.'
 STREAM_NOT_CONNECTED_TIP = 'Connect to the Crazyflie so that the client can find the camera deck.'
-WIFI_SETUP_HINT = 'To set up Wifi, connect to the Crazyflie over USB\nand open "Connect to Wifi Camera".'
+# The name of the item of the menu that opens the Wifi dialog, which the button in the video area is called too
+WIFI_DIALOG_NAME = 'Connect to Wifi Camera'
+# The least width of the message in the video area, in pixels, so that a long one wraps in lines that read well
+HINT_MIN_WIDTH = 340
+WIFI_SETUP_HINT = 'To set up Wifi, connect to the Crazyflie over USB first.'
 
 # What the two Wifi rows in the checklist say for each way of connecting: the deck's side, then the computer's
 WIFI_CHECKLIST_TEXTS = {
@@ -131,6 +137,15 @@ def _stream_button_style(fill, border):
         % (fill, border))
 
 
+# A button on the dark video area (the colors of videoFrame in the .ui file are #181818 and #d0d0d0): dark, with a
+# light text and a border that is not louder than the text, and one step lighter when the mouse is over it
+STYLE_DARK_BUTTON = (
+    'QPushButton { background-color: #2e2e2e; color: #d0d0d0; border: 1px solid #4a4a4a; border-radius: 2px;'
+    ' padding: 4px 12px; }'
+    'QPushButton:hover { background-color: #3a3a3a; border-color: #6a6a6a; }'
+    'QPushButton:pressed { background-color: #242424; }'
+    'QPushButton:focus { border-color: #8a8a8a; }')
+
 STYLE_STREAM_BUTTON = _stream_button_style(_rgba(COLOR_STREAM, TINT_OPACITY), COLOR_STREAM)
 STYLE_STOP_BUTTON = _stream_button_style(_rgba(COLOR_RED, TINT_OPACITY), COLOR_RED)
 
@@ -155,6 +170,16 @@ def _padded_pixmap(pixmap, top):
     painter.drawPixmap(0, top, pixmap)
     painter.end()
     return padded
+
+
+def theme_icon_colors(widget):
+    """The colors of the icons that are drawn in the color of the text: the enabled one and the disabled one.
+    On a dark theme they follow the palette, so that the icons are light, and on a light theme they are as chosen."""
+    palette = widget.palette()
+    if palette.color(QPalette.ColorRole.Window).lightness() < DARK_THEME_LIGHTNESS:
+        return (palette.color(QPalette.ColorGroup.Active, QPalette.ColorRole.ButtonText).name(),
+                palette.color(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText).name())
+    return COLOR_ICON_ENABLED, COLOR_ICON_DISABLED
 
 
 def _tinted_icon(name, color, disabled_color=None, size=16, top_padding=0):
@@ -209,6 +234,8 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
 
     connectionFinishedSignal = pyqtSignal(str)
     disconnectedSignal = pyqtSignal(str)
+    # The user asked for the Wifi dialog of the camera deck, from a link in a message
+    wifiSettingsRequested = pyqtSignal()
 
     LOG_NAME_CAN_FLY = 'sys.canfly'
     LOG_NAME_SUPERVISOR_INFO = 'supervisor.info'
@@ -276,16 +303,17 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
             False: _tinted_pixmap('camera-video-off.svg', COLOR_CAMERA, 48),
         }
         self._streaming = False
+        self._stream_host = None        # an address typed by the user, which is used instead of the deck's own
         self._stream_error = ''
         self._deck_available = False    # a camera deck answers on the Crazyflie, so its settings can be changed
         self.set_camera_status(False, False)
         self.recordingSavedIconLabel.setPixmap(self._status_icons[True])
 
         self.streamButton.setIcon(_tinted_icon('play-fill.svg', COLOR_STREAM, COLOR_ICON_DISABLED))
-        self._record_icon_idle = _tinted_icon('record-fill.svg', COLOR_ICON_ENABLED, COLOR_ICON_DISABLED)
         self._record_icon_on = _tinted_icon('record-fill.svg', COLOR_RED)
         self._record_icon_dim = QIcon(_tinted_pixmap('record-fill.svg', COLOR_RED, 16, RECORDING_DIM_OPACITY))
-        self.recordButton.setIcon(self._record_icon_idle)
+        self._apply_theme_icons()
+        self._theme_icons_ready = True
 
         self._stop_icon = _tinted_icon('stop-fill.svg', COLOR_RED, COLOR_ICON_DISABLED)
         self._stream_icon = self.streamButton.icon()
@@ -312,21 +340,11 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
         self._recording_saved_timer.setSingleShot(True)
         self._recording_saved_timer.setInterval(RECORDING_SAVED_BAR_MS)
         self._recording_saved_timer.timeout.connect(self.recordingSavedBar.hide)
-        self.commanderUpButton.setIcon(
-            _tinted_icon('chevron-double-up.svg', COLOR_ICON_ENABLED, COLOR_ICON_DISABLED,
-                         top_padding=UP_DOWN_ICON_TOP_PADDING))
-        self.commanderDownButton.setIcon(
-            _tinted_icon('chevron-double-down.svg', COLOR_ICON_ENABLED, COLOR_ICON_DISABLED,
-                         top_padding=UP_DOWN_ICON_TOP_PADDING))
-
         # The icon sits closer to the top edge than the label does to the bottom, so nudge it down
         icon_size = QSize(16, 16 + UP_DOWN_ICON_TOP_PADDING)
         self.commanderUpButton.setIconSize(icon_size)
         self.commanderDownButton.setIconSize(icon_size)
-        for button, icon in ((self.commanderYawLeftButton, 'arrow-counterclockwise.svg'),
-                             (self.commanderYawRightButton, 'arrow-clockwise.svg')):
-            button.setIcon(_tinted_icon(icon, COLOR_ICON_ENABLED, COLOR_ICON_DISABLED,
-                                        top_padding=UP_DOWN_ICON_TOP_PADDING))
+        for button in (self.commanderYawLeftButton, self.commanderYawRightButton):
             button.setIconSize(icon_size)
             button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
 
@@ -349,19 +367,107 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
         self._video.hide()
         self._video.set_banner(DISCONNECTED_BANNER)
         # The host of the camera deck, None to look for it on the network. TODO: from the API of the deck
-        self._stream_host = None
         self._stream_controller = CameraStreamController(self)
         self._stream_controller.frameAvailable.connect(self._show_frame)
         self._stream_controller.stateChanged.connect(self._stream_state_changed)
         self._stream_controller.statsChanged.connect(self._stream_stats_changed)
         self._stream_controller.recordingFinished.connect(self._recording_finished)
-        self._stream_controller.choiceNeeded.connect(self._choose_deck)
         # The threads of the stream and the deck have to be stopped before Qt deletes what they signal, and a
         # recording has to be closed to make a file that can be played
         QApplication.instance().aboutToQuit.connect(self._shutdown)
-        self.streamButton.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.streamButton.customContextMenuRequested.connect(self._on_stream_menu)
+        self._setup_address_button()
+        self._setup_hint_buttons()
         self._update_stream_button()
+
+    def _apply_theme_icons(self):
+        """Draw the icons that have the color of the text, in the color of the theme: black on a light one, light on
+        a dark one"""
+        enabled, disabled = theme_icon_colors(self)
+        self._record_icon_idle = _tinted_icon('record-fill.svg', enabled, disabled)
+        if not getattr(self, '_recording', False):
+            self.recordButton.setIcon(self._record_icon_idle)
+        for button, icon in ((self.commanderUpButton, 'chevron-double-up.svg'),
+                             (self.commanderDownButton, 'chevron-double-down.svg'),
+                             (self.commanderYawLeftButton, 'arrow-counterclockwise.svg'),
+                             (self.commanderYawRightButton, 'arrow-clockwise.svg')):
+            button.setIcon(_tinted_icon(icon, enabled, disabled, top_padding=UP_DOWN_ICON_TOP_PADDING))
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        # When the theme changes while the client runs, the icons have to be drawn again
+        if event.type() == QEvent.Type.PaletteChange and getattr(self, '_theme_icons_ready', False):
+            self._apply_theme_icons()
+
+    def _setup_hint_buttons(self):
+        label = self.videoPlaceholderHintLabel
+        label.setWordWrap(True)       # the message can be longer than the video area is wide
+        label.setMinimumWidth(HINT_MIN_WIDTH)
+        # A button for the messages that are solved in the Wifi dialog, which is the main window's
+        self.wifiSettingsButton = QPushButton(WIFI_DIALOG_NAME)
+        self.wifiSettingsButton.setStyleSheet(STYLE_DARK_BUTTON)
+        self.wifiSettingsButton.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.wifiSettingsButton.setVisible(False)
+        self.wifiSettingsButton.clicked.connect(self.wifiSettingsRequested.emit)
+        self.videoPlaceholderLayout.addWidget(self.wifiSettingsButton, 0, Qt.AlignmentFlag.AlignHCenter)
+
+    def _set_placeholder_hint(self, text, wifi_settings=False):
+        """Show a message in the video area, with a button to the Wifi dialog when that is where it is solved"""
+        self.videoPlaceholderHintLabel.setText(text)
+        self.videoPlaceholderHintLabel.setVisible(bool(text))
+        button = getattr(self, 'wifiSettingsButton', None)
+        if button is not None:
+            button.setVisible(wifi_settings)
+
+    def _setup_address_button(self):
+        """A way to type the address of the camera deck, for a deck that cannot tell it (firmware without the Wifi
+        status). A button of its own, as the Stream button can be disabled and then gets no menu.
+
+        TODO(firmware): a fallback until the Wifi API of the camera deck firmware is merged and the deck remembers its
+        address. Review then whether the button, set_stream_host() and _stream_host are still needed.
+        """
+        self.addressButton = QPushButton('Address...')
+        self.addressButton.setObjectName('addressButton')
+        self.addressButton.setStyleSheet(TOOLBAR_BUTTON_STYLE.replace('streamButton', 'addressButton'))
+        self.addressButton.setFont(QApplication.font('QPushButton'))
+        self.addressButton.clicked.connect(self._on_address_clicked)
+        layout = self.streamToolbarLayout
+        layout.insertWidget(layout.indexOf(self.recordButton) + 1, self.addressButton)
+        self._update_address_button()
+
+    def _update_address_button(self):
+        button = getattr(self, 'addressButton', None)
+        if button is None:
+            return
+        busy = self._streaming or self._stream_controller.state() == 'waiting'
+        button.setEnabled(not busy)
+        if self._stream_host:
+            button.setToolTip('The video comes from %s, an address that was typed in. Click to change it.'
+                              % self._stream_host)
+        else:
+            button.setToolTip('Type the address of the camera deck. The client gets it from the deck itself, this '
+                              'is for a deck that cannot tell it.')
+
+    def _on_address_clicked(self):
+        text, ok = QInputDialog.getText(
+            self, 'Address of the camera deck',
+            'The IP address of the camera deck on the network.\nThe client normally gets it from the deck itself.'
+            ' Leave it empty to go back to that.', text=self._stream_host or '')
+        if ok and not self.set_stream_host(text):
+            QMessageBox.warning(self, 'Address of the camera deck', '"%s" is not an IPv4 address, like 192.168.1.20.'
+                                % text.strip())
+
+    def set_stream_host(self, text):
+        """Get the video from the address (text) instead of the one the deck tells, empty to go back to that.
+        Returns False, and changes nothing, if it is not an IPv4 address."""
+        text = text.strip()
+        if text:
+            try:
+                ipaddress.IPv4Address(text)
+            except ValueError:
+                return False
+        self._stream_host = text or None
+        self._update_camera_status()
+        return True
 
     def _shutdown(self):
         self._stream_controller.stop_recording()
@@ -369,55 +475,21 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
         self._deck_controller.stop()
 
     def _on_stream_clicked(self):
-        if self._stream_controller.state() in ('searching', 'waiting', 'streaming', 'stalled'):
+        if self._stream_controller.state() in ('waiting', 'streaming', 'stalled'):
             self._stream_controller.stop()
         else:
-            self._stream_controller.start(self._deck_address(), preferred=self._remembered_deck())
+            self._stream_controller.start(self._deck_address())
 
     def _deck_address(self):
-        """Where to get the video from: the address the deck says it has on the network, if it says so, as that is
-        the deck of this Crazyflie for certain. Otherwise the network is searched for decks."""
+        """Where to get the video from: the address that the deck of the connected Crazyflie says it has on the
+        network, so that it is the deck of this Crazyflie for certain and not another on the same network. None
+        when it has none."""
         status = self._deck_wifi
         if self._stream_host:
             return self._stream_host
         if status is not None and status.state == 'got_ip' and status.ip != '0.0.0.0':
             return status.ip
         return None
-
-    def _remembered_deck(self):
-        try:
-            return Config().get('camera_deck_name')
-        except KeyError:
-            return None
-
-    def _remember_deck(self, name):
-        Config().set('camera_deck_name', name)
-        try:
-            Config().save_file()
-        except OSError:
-            logger.warning('Could not save the camera deck choice')
-
-    def _on_stream_menu(self, position):
-        menu = QMenu(self)
-        action = menu.addAction('Choose camera deck...')
-        if menu.exec(self.streamButton.mapToGlobal(position)) is action:
-            self._stream_controller.start(choose=True)
-
-    def _choose_deck(self, decks):
-        """Ask which of the camera decks on the network to watch, then stream from it"""
-        menu = QMenu(self)
-        menu.setToolTipsVisible(True)
-        menu.addAction('Camera decks on the network:').setEnabled(False)
-        for deck in decks:
-            menu.addAction('%s (%s)' % (deck.name, deck.host)).setData(deck)
-        action = menu.exec(self.streamButton.mapToGlobal(self.streamButton.rect().bottomLeft()))
-        deck = action.data() if action is not None else None
-        if deck is None:
-            self.videoPlaceholderHintLabel.setText('More than one camera deck was found. Click Stream to choose.')
-            self.videoPlaceholderHintLabel.setVisible(True)
-            return
-        self._remember_deck(deck.name)
-        self._stream_controller.start(deck.host, deck_name=deck.name)
 
     def _show_frame(self):
         image = self._stream_controller.latest_frame()
@@ -428,22 +500,19 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
         self._video.set_image(image)
 
     def _stream_stats_changed(self, fps, lost):
-        name = self._stream_controller.deck_name()
-        self._video.set_overlay('%s%.1f fps, %d lost' % (name + ', ' if name else '', fps, lost))
+        self._video.set_overlay('%.1f fps, %d lost' % (fps, lost))
 
     def _stream_state_changed(self, state, message):
         logger.info('Video stream: %s %s', state, message)
         # What went wrong stays in the video area, which is updated now and then, until the video is tried again
         self._stream_error = message if state == 'error' else ''
-        if state in ('searching', 'waiting'):
+        if state == 'waiting':
             # The button stops the attempt, which is all it can do until the video comes
             self.streamButton.setIcon(self._stop_icon)
             self.streamButton.setStyleSheet(STYLE_STOP_BUTTON)
             self.streamButton.setEnabled(True)
             self.streamButton.setToolTip('Cancel')
-            self.videoPlaceholderHintLabel.setText('Looking for the camera deck...' if state == 'searching'
-                                                   else 'Waiting for the video...')
-            self.videoPlaceholderHintLabel.setVisible(True)
+            self._set_placeholder_hint('Waiting for the video...')
         elif state == 'streaming':
             self.set_camera_status(True, True, network=self._network)
             self.set_streaming(True)
@@ -455,8 +524,7 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
             self._update_stream_button()
             if state == 'error':
                 self._show_deck_wifi()
-                self.videoPlaceholderHintLabel.setText(message)
-                self.videoPlaceholderHintLabel.setVisible(True)
+                self._set_placeholder_hint(message, wifi_settings=message == NO_ANSWER_MESSAGE)
 
     def set_stream_size(self, width, height):
         """Show the video area for a stream of width x height pixels"""
@@ -544,6 +612,11 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
         """Show the streaming state. Recording is only possible while streaming"""
         self._streaming = streaming
         self._video.setVisible(streaming)
+        panel = getattr(self, '_camera_panel', None)
+        if panel is not None:
+            panel.set_selection_available(streaming)
+        if not streaming:
+            self._video.cancel_selection()
         if not streaming:
             self._video.clear()
         self._place_video()
@@ -682,28 +755,35 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
         self._update_camera_status()
 
     def _update_settings_enabled(self):
-        """The camera settings go to the deck over the Crazyflie, so they are only there to use when a deck answers"""
-        enabled = self._deck_available
-        self.cameraSettingsBox.setEnabled(enabled)
-        if enabled:
+        """The camera settings go to the deck over the Crazyflie, so they can only be changed when a deck answers"""
+        locked = not self._deck_available
+        if not locked:
             tip = ''
         elif not self._isConnected:
             tip = SETTINGS_NOT_CONNECTED_TIP
         else:
             tip = SETTINGS_NO_DECK_TIP
+        # The sections stay open to look at, and the info icons readable: only the controls are locked
+        self._camera_panel.set_locked(locked, tip)
         self.cameraSettingsBox.setToolTip(tip)
 
     def _update_stream_button(self):
+        self._update_address_button()
+        self._update_stream_button_state()
+
+    def _update_stream_button_state(self):
         """The button starts the video when the deck is on a network that this computer is on too, and stops it
         while it goes on. At other times it is disabled, with the reason as its tooltip."""
         controller = getattr(self, '_stream_controller', None)
         state = controller.state() if controller is not None else 'stopped'
-        running = self._streaming or state in ('searching', 'waiting', 'streaming', 'stalled')
+        running = self._streaming or state in ('waiting', 'streaming', 'stalled')
         if running:
             self.streamButton.setEnabled(True)
             self.streamButton.setToolTip('Stop the video')
             return
-        if not self._deck_connected and not self._isConnected:
+        if self._stream_host:
+            reason = ''
+        elif not self._deck_connected and not self._isConnected:
             reason = STREAM_NOT_CONNECTED_TIP
         elif not self._deck_connected:
             reason = 'The camera deck is not on a Wifi network. Set it up in "Connect to Wifi Camera".'
@@ -712,7 +792,8 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
         else:
             reason = ''
         self.streamButton.setEnabled(not reason)
-        self.streamButton.setToolTip(reason or 'Start the video')
+        self.streamButton.setToolTip(reason or ('Start the video from %s, the address that was typed in'
+                                                % self._stream_host if self._stream_host else 'Start the video'))
 
     def _check_computer_network(self):
         """The computer can join or leave a network at any time, which the deck does not tell"""
@@ -745,6 +826,8 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
             if status.state == 'failed':
                 return 'Camera deck could not join the network%s' % name
             return 'Camera deck is not on a network'
+        if not self._deck_connected and not self._isConnected:
+            return 'Not connected to a Crazyflie'
         if not self._deck_connected:
             return 'Not connected to camera deck'
 
@@ -782,7 +865,7 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
 
         ready = deck_connected and pc_connected
         # Without a Crazyflie there is nothing to check yet: one message says what to do first
-        no_crazyflie = not ready and not deck_connected and not self._isConnected
+        no_crazyflie = not ready and not deck_connected and not self._isConnected and not self._stream_host
         for widget in (self.wifiDeckIconLabel, self.wifiDeckLabel, self.wifiPcIconLabel, self.wifiPcLabel):
             widget.setVisible(not no_crazyflie)
         self.videoPlaceholderIconLabel.setPixmap(self._camera_pixmaps[ready])
@@ -791,20 +874,27 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
         else:
             title = 'Camera Ready:' if ready else 'Camera Not Ready:'
         self.videoPlaceholderTitleLabel.setText(title)
+        # One message on its own is centered under the icon, the rows of the checklist are lined up on the left
+        alignment = Qt.AlignmentFlag.AlignHCenter if no_crazyflie else Qt.AlignmentFlag.AlignLeft
+        self.videoPlaceholderTitleLabel.setAlignment(alignment)
+        self.videoPlaceholderHintLabel.setAlignment(alignment)
         # Without a connection to the deck, tell how to set up the Wifi, which is done over USB
+        wifi_settings = False
         if ready:
             hint = self._stream_error or 'Press "Stream" to start video feed.'
+        elif self._stream_host:
+            hint = 'Press "Stream" to start the video from %s,\nthe address that was typed in.' % self._stream_host
         elif no_crazyflie:
             hint = NOT_CONNECTED_HINT
         elif not deck_connected:
             hint = WIFI_SETUP_HINT
+            wifi_settings = True
         elif mode == WifiMode.JOIN:
             hint = 'The camera deck is on %s.\nJoin it on this computer to see the video.' % (
                 '"%s"' % self._network if self._network else 'a network')
         else:
             hint = ''
-        self.videoPlaceholderHintLabel.setText(hint)
-        self.videoPlaceholderHintLabel.setVisible(bool(hint))
+        self._set_placeholder_hint(hint, wifi_settings)
         self._update_stream_button()
 
     def set_signal_strength(self, dbm):
@@ -842,6 +932,10 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
     def _setup_camera_settings(self):
         self._camera_panel = panel = CameraSettingsPanel()
         panel.settingChanged.connect(self._apply_camera_setting)
+        # The crop window can be chosen by drawing a box on the video
+        panel.selectAreaToggled.connect(self._on_select_area_toggled)
+        self._video.selectionMade.connect(self._area_selected)
+        self._video.selectionCancelled.connect(lambda: panel.set_selecting(False))
         self.cameraSettingsLayout.addWidget(panel)
         self._update_settings_enabled()
 
@@ -856,6 +950,20 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
         self._network_timer.setInterval(NETWORK_CHECK_MS)
         self._network_timer.timeout.connect(self._check_computer_network)
         self._network_timer.start()
+
+    def _on_select_area_toggled(self, selecting):
+        if not selecting:
+            self._video.cancel_selection()
+        elif self._streaming:
+            self._video.start_selection(self._camera_panel.snap_selection)
+        else:
+            self._camera_panel.set_selecting(False)
+
+    def _area_selected(self, rect, size):
+        """A box was drawn on the video: it is the crop window to ask for"""
+        self._camera_panel.set_selecting(False)
+        self._camera_panel.apply_selection((rect.x(), rect.y(), rect.width(), rect.height()),
+                                           (size.width(), size.height()))
 
     def _apply_camera_setting(self, name, value):
         logger.info('Camera setting [%s] changed to [%s]', name, value)

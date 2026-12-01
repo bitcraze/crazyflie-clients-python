@@ -42,8 +42,9 @@ from cfclient.ui.widgets.accordion import Accordion
 from cfclient.ui.widgets.info_label import InfoLabel
 from cfclient.ui.widgets.segmented_control import Segment, SegmentedControl
 from cfclient.utils.camera_deck import (CROP_HEIGHT_STEP, CROP_POSITION_STEP, CROP_WIDTH_STEP, EXPOSURE_MAX_US,
-                                        EXPOSURE_MIN_US, GAIN_MAX, MIN_OUTPUT_SIZE, VIEW_HEIGHT,
+                                        EXPOSURE_MIN_US, GAIN_MAX, VIEW_HEIGHT,
                                         VIEW_WIDTH, Framing, valid_scales)
+from cfclient.utils.crop_selection import MIN_CROP_HEIGHT, MIN_CROP_WIDTH, crop_to_selection, selection_to_crop
 
 __author__ = 'Bitcraze AB'
 __all__ = ['CameraSettingsPanel']
@@ -51,10 +52,9 @@ __all__ = ['CameraSettingsPanel']
 # The crop window is measured in the 1280 x 720 view of the sensor, (0, 0) is the top left corner. The position is
 # even, the width a multiple of 16 and the height of 8 (more when the picture is scaled down), see camera_deck.py
 DEFAULT_CROP = tuple(Framing.default().crop)
-# The smallest window, from the smallest output size, in steps the window can have
-MIN_CROP_WIDTH = -(-MIN_OUTPUT_SIZE[0] // CROP_WIDTH_STEP) * CROP_WIDTH_STEP
-MIN_CROP_HEIGHT = -(-MIN_OUTPUT_SIZE[1] // CROP_HEIGHT_STEP) * CROP_HEIGHT_STEP
 # The options are fractions of the crop window, so say that, a percentage reads as a share of the sensor
+SELECT_AREA_TIP = 'Drag a box on the video to choose the crop window. Esc or a right click cancels.'
+SELECT_AREA_NEEDS_VIDEO = 'Start the video to choose the crop window on it.'
 OUTPUT_SCALE_NAMES = {1: 'same as crop', 2: '\u00bd of crop', 3: '\u2153 of crop', 4: '\u00bc of crop'}
 CROP_TOOLTIPS = {
     'X': 'Where the window starts from the left edge of the view, in pixels (even numbers)',
@@ -218,9 +218,10 @@ def _wrap(layout):
 def _set_row_enabled(widget, enabled):
     """Enable or disable a row, fading it when disabled as Qt's own disabled look is subtle.
     The info icons stay usable, as the explanation of a setting is most needed when it is not available.
-    A row of a setting that the firmware does not have yet stays disabled."""
-    if widget.property('unavailable'):
+    A row of a setting that the firmware does not have yet, or of a panel that is locked, stays disabled."""
+    if widget.property('unavailable') or widget.property('locked'):
         enabled = False
+    selection_button = widget.findChild(QPushButton, 'selectAreaButton')
     effect = widget.graphicsEffect()
     if effect is None:
         effect = QGraphicsOpacityEffect(widget)
@@ -229,6 +230,9 @@ def _set_row_enabled(widget, enabled):
     for child in widget.findChildren(QWidget):
         if not isinstance(child, InfoLabel):
             child.setEnabled(enabled)
+    if selection_button is not None:
+        # Selecting on the video needs the video: the panel says when there is one
+        selection_button.setEnabled(enabled and bool(selection_button.property('available')))
 
 
 def _mark_unavailable(widget):
@@ -305,6 +309,8 @@ def _stacked_row(text, control, info=None):
 
 class CameraSettingsPanel(QWidget):
     settingChanged = pyqtSignal(str, object)
+    # The user wants to choose the crop window on the video (True), or does not any more (False)
+    selectAreaToggled = pyqtSignal(bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -316,6 +322,11 @@ class CameraSettingsPanel(QWidget):
         self._refreshers = []     # redo the enabling of the rows of a section
         self._unavailable = set(UNAVAILABLE_SETTINGS)
         self._set_framing = None
+        self._select_button = None
+        self._current_crop = lambda: DEFAULT_CROP
+        self._apply_crop = None
+        self._locked = False
+        self._lock_tip = ''
 
         self._accordion = Accordion()
         self._add_framing()
@@ -349,6 +360,36 @@ class CameraSettingsPanel(QWidget):
         layout.addWidget(scroll)
         self.set_unavailable(())
 
+    def set_selection_available(self, available):
+        """Say whether there is a video to choose the crop window on, which is what the Select area button needs"""
+        button = self._select_button
+        button.setProperty('available', available)
+        row = self._rows['framing']
+        button.setEnabled(available and not row.property('locked') and not row.property('unavailable'))
+        button.setToolTip(SELECT_AREA_TIP if available else SELECT_AREA_NEEDS_VIDEO)
+        if not available:
+            self.set_selecting(False)
+
+    def set_selecting(self, selecting):
+        """Show that the user is choosing on the video or is not, without telling anybody"""
+        self._select_button.blockSignals(True)
+        self._select_button.setChecked(selecting)
+        self._select_button.blockSignals(False)
+
+    def snap_selection(self, rect, picture_size):
+        """A box drawn on the picture as the deck will make it: the box (x, y, width, height, in pixels of the
+        picture) and a text for its size. For showing it while it is drawn."""
+        crop = self._current_crop()
+        window = selection_to_crop(rect, picture_size, crop)
+        return crop_to_selection(window, picture_size, crop), '%d x %d' % window[2:]
+
+    def apply_selection(self, rect, picture_size):
+        """Use a box drawn on the picture as the crop window. Nothing happens if it is the window that is set."""
+        crop = self._current_crop()
+        window = selection_to_crop(rect, picture_size, crop)
+        if window != crop and self._apply_crop is not None:
+            self._apply_crop(window)
+
     def set_unavailable(self, names):
         """Grey out the settings the camera deck does not have, besides the ones the firmware has not got in
         any version yet. The rest are available."""
@@ -361,6 +402,24 @@ class CameraSettingsPanel(QWidget):
         self._frame_rate_label.setVisible('frame_rate' not in self._unavailable)
         for refresh in self._refreshers:
             refresh()
+        self._apply_lock_tip()
+
+    def set_locked(self, locked, tip=''):
+        """Lock the controls, for when the settings cannot be changed. The sections can still be opened and the info
+        icons read, to see what there is, and the values are still shown. The tip says why it is locked."""
+        self._locked = locked
+        self._lock_tip = tip
+        for row in self._rows.values():
+            row.setProperty('locked', locked)
+            _set_row_enabled(row, True)
+        for refresh in self._refreshers:
+            refresh()
+        self._apply_lock_tip()
+
+    def _apply_lock_tip(self):
+        for row in self._rows.values():
+            if not row.property('unavailable'):
+                row.setToolTip(self._lock_tip if self._locked else '')
 
     def set_values(self, values):
         """Show the values the camera deck has, a dict of the setting names of camera_deck.py. Nothing is sent."""
@@ -476,8 +535,18 @@ class CameraSettingsPanel(QWidget):
         reset = QPushButton('Reset')
         reset.setToolTip('Go back to the default window, %d x %d' % DEFAULT_CROP[2:])
         reset.setCursor(Qt.CursorShape.PointingHandCursor)
+        select = QPushButton('Select area')
+        select.setObjectName('selectAreaButton')
+        select.setCheckable(True)
+        select.setProperty('available', False)
+        select.setEnabled(False)
+        select.setCursor(Qt.CursorShape.PointingHandCursor)
+        select.setToolTip(SELECT_AREA_NEEDS_VIDEO)
+        select.toggled.connect(self.selectAreaToggled.emit)
+        self._select_button = select
         head = _label('Sensor crop window', INFO_CROP)
         head.addStretch()
+        head.addWidget(select)
         head.addWidget(reset)
         column = QVBoxLayout()
         column.addLayout(head)
@@ -489,6 +558,7 @@ class CameraSettingsPanel(QWidget):
         resolution = QComboBox()
         resolution_row = _stacked_row('Scaled output resolution', resolution, INFO_RESOLUTION)
         section.content_layout.addWidget(resolution_row)
+        self._rows['framing_resolution'] = resolution_row
         # The picture is scaled down by a whole number, the same on both axes to keep its proportions. Only the
         # numbers that the window size allows are offered, as the deck turns down the others.
 
@@ -538,13 +608,17 @@ class CameraSettingsPanel(QWidget):
             reset.setEnabled(tuple(b.value() for b in spin_boxes) != DEFAULT_CROP)
             announce_framing()
 
-        def reset_crop():
-            for box, value in zip(spin_boxes, DEFAULT_CROP):
+        def apply_crop(window):
+            """Set a window and tell the deck, as when the numbers are typed"""
+            for box, value in zip(spin_boxes, window):
                 box.blockSignals(True)
                 box.setRange(0, VIEW_WIDTH)  # the current limits depend on the old window
                 box.setValue(value)
                 box.blockSignals(False)
             crop_changed()
+
+        def reset_crop():
+            apply_crop(DEFAULT_CROP)
 
         def set_framing(framing):
             """Show the framing the deck has, without sending anything"""
@@ -568,6 +642,8 @@ class CameraSettingsPanel(QWidget):
             resolution.blockSignals(False)
 
         self._set_framing = set_framing
+        self._apply_crop = apply_crop
+        self._current_crop = lambda: tuple(b.value() for b in spin_boxes)
 
         update_limits()
         update_resolutions()

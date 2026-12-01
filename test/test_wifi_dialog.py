@@ -54,11 +54,14 @@ class NetworksFromScanTest(unittest.TestCase):
 
 
 class ScanButtonTest(unittest.TestCase):
-    def dialog(self, link='usb://0', **wifi_arguments):
+    def dialog(self, link='usb://0', ssid=None, **wifi_arguments):
         helper = MagicMock()
         helper.cf.link_uri = link
         helper.cf.is_connected.return_value = True
         endpoint = FakeCameraEndpoint()
+        if ssid is not None:
+            # Before the dialog is made: it reads the status in a thread as soon as it has a link
+            endpoint._state['wifi.ssid'] = ssid
         self.fake = FakeWifi(endpoint, **wifi_arguments)
         self.endpoint = endpoint
         wifi = CameraWifi(self.fake, endpoint)
@@ -162,8 +165,8 @@ class ScanButtonTest(unittest.TestCase):
 class JoinTest(unittest.TestCase):
     PASSWORD = FakeWifi.PASSWORD
 
-    def dialog(self, link='usb://0', **wifi_arguments):
-        return ScanButtonTest.dialog(self, link, scan_seconds=0.02, join_seconds=0.3, **wifi_arguments)
+    def dialog(self, link='usb://0', ssid=None, **wifi_arguments):
+        return ScanButtonTest.dialog(self, link, ssid, scan_seconds=0.02, join_seconds=0.3, **wifi_arguments)
 
     def scanned(self, **wifi_arguments):
         dialog = self.dialog(**wifi_arguments)
@@ -269,9 +272,7 @@ class JoinTest(unittest.TestCase):
         self.assertEqual(self.fake.state(), WifiState.DISCONNECTED)
 
     def test_a_deck_that_is_already_on_a_network_shows_it(self):
-        helper_dialog = self.dialog(join_state=WifiState.GOT_IP)
-        self.endpoint._state['wifi.ssid'] = b'QuatroGansos'
-        helper_dialog.set_link('usb://0')
+        helper_dialog = self.dialog(ssid=b'QuatroGansos', join_state=WifiState.GOT_IP)
         self.assertTrue(wait_for(lambda: helper_dialog.statusLabel.text() == 'Connected to QuatroGansos'))
         self.assertFalse(helper_dialog.disconnectButton.isHidden())
 

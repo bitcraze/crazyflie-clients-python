@@ -41,7 +41,6 @@ import time
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 from PyQt6.QtGui import QImage
 
-from cfclient.utils.camera_discovery import discover, resolve
 from cfclient.utils.camera_recorder import CameraRecorder
 from cfclient.utils.camera_stream import CameraStream
 
@@ -60,7 +59,7 @@ STATS_INTERVAL_MS = 500
 
 
 class CameraStreamController(QObject):
-    # 'searching' (looking for the deck), 'waiting' (asked for the stream, nothing yet), 'streaming', 'stalled' (it was
+    # 'waiting' (asked for the stream, nothing yet), 'streaming', 'stalled' (it was
     # streaming, now nothing), 'stopped' and 'error', with a message for the user
     stateChanged = pyqtSignal(str, str)
     # There is a new frame, get it with latest_frame()
@@ -69,8 +68,6 @@ class CameraStreamController(QObject):
     statsChanged = pyqtSignal(float, int)
     # A recording ended by itself, with a RecordingResult. One that is stopped with stop_recording() is not told.
     recordingFinished = pyqtSignal(object)
-    # Several camera decks were found and none is the one to use, with the list of CameraAddress to choose from
-    choiceNeeded = pyqtSignal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -82,7 +79,6 @@ class CameraStreamController(QObject):
         self._token = 0              # tells a thread that its start has been cancelled
         self._recorder = None
         self._state = 'stopped'
-        self._deck_name = None
         self._last_frame_time = 0.0
         self._timer = QTimer(self)
         self._timer.setInterval(STATS_INTERVAL_MS)
@@ -91,21 +87,16 @@ class CameraStreamController(QObject):
     def state(self):
         return self._state
 
-    def deck_name(self):
-        """The name of the camera deck that is streamed from, None if not known"""
-        return self._deck_name
-
-    def start(self, host=None, preferred=None, choose=False, deck_name=None):
-        """Start the stream from the host (a name or an address). Without a host the network is searched: the deck
-        called preferred is used if it is there, a single deck is used, and with several choiceNeeded is emitted. With
-        choose set the choice is always asked for."""
+    def start(self, host):
+        """Start the stream from the host (an address). It is the address of the camera deck of the Crazyflie, so
+        that no other camera deck on the network is used."""
         self.stop(quiet=True)
         with self._lock:
             self._token += 1
             token = self._token
-        self._set_state('searching' if not host else 'waiting', '')
+        self._set_state('waiting', '')
         self._timer.start()
-        threading.Thread(target=self._start, args=(host, token, preferred, choose, deck_name),
+        threading.Thread(target=self._start, args=(host, token),
                          name='camera-stream-start', daemon=True).start()
 
     def stop(self, quiet=False):
@@ -147,28 +138,11 @@ class CameraStreamController(QObject):
 
     # ---- in threads
 
-    def _start(self, host, token, preferred, choose, deck_name):
-        address = host
-        self._deck_name = deck_name
-        if not address:
-            found = discover()
-            if not found:
-                self._fail(token, 'No camera deck found on the network. Is this computer on the same Wifi?')
-                return
-            chosen = [deck for deck in found if deck.name == preferred]
-            if choose or (not chosen and len(found) > 1):
-                if token == self._token:
-                    self._set_state('stopped', '')
-                    self._emit('choiceNeeded', found)
-                return
-            deck = chosen[0] if chosen else found[0]
-            address = deck.host
-            self._deck_name = deck.name
-            logger.info('Camera deck found: %s', deck)
-        ip = resolve(address)
-        if ip is None:
-            self._fail(token, 'Could not find %s' % address)
+    def _start(self, host, token):
+        if not host:
+            self._fail(token, 'The camera deck of this Crazyflie has no address on the network.')
             return
+        ip = host
         stream = CameraStream(ip, on_frame=lambda jpeg, number: self._frame(jpeg, token, number),
                               on_error=lambda message: self._fail(token, message))
         with self._lock:

@@ -12,7 +12,11 @@ from unittest import mock
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 from PyQt6.QtCore import QEventLoop, QTimer  # noqa: E402
-from PyQt6.QtWidgets import QApplication  # noqa: E402
+from PyQt6.QtCore import Qt  # noqa: E402
+from PyQt6.QtWidgets import (QAbstractButton, QAbstractSlider, QAbstractSpinBox, QApplication,  # noqa: E402
+                             QComboBox, QToolButton)
+
+from cfclient.ui.widgets.info_label import InfoLabel  # noqa: E402
 
 from cfclient.utils import camera_wifi  # noqa: E402
 
@@ -77,9 +81,11 @@ class JoiningTest(unittest.TestCase):
         self.assertIsNone(CameraWifi.joining)
 
 
-def tab(status=None, deck_connected=False, mode=WifiMode.JOIN, network=None, pc_connected=True):
-    return SimpleNamespace(_wifi_mode=mode, _deck_wifi=status, _deck_connected=deck_connected, _network=network,
-                           _own_network=None, _pc_connected=pc_connected)
+def tab(status=None, deck_connected=False, mode=WifiMode.JOIN, network=None, pc_connected=True,
+        crazyflie=True):
+    return SimpleNamespace(_isConnected=crazyflie, _wifi_mode=mode, _deck_wifi=status,
+                           _deck_connected=deck_connected, _network=network, _own_network=None,
+                           _pc_connected=pc_connected)
 
 
 def text(**kwargs):
@@ -93,6 +99,9 @@ def status(state, ssid='QuatroGansos', ip='0.0.0.0'):
 class StatusTextTest(unittest.TestCase):
     def test_without_a_word_from_the_deck(self):
         self.assertEqual(text(), 'Not connected to camera deck')
+
+    def test_without_a_crazyflie(self):
+        self.assertEqual(text(crazyflie=False), 'Not connected to a Crazyflie')
 
     def test_a_deck_that_is_on_no_network(self):
         self.assertEqual(text(status=status('disconnected', ssid='')), 'Camera deck is not on a network')
@@ -130,12 +139,12 @@ class DeckAddressTest(unittest.TestCase):
 
 
 class StreamButtonTest(unittest.TestCase):
-    def button(self, deck_connected, pc_connected, streaming=False, state='stopped', crazyflie=True):
+    def button(self, deck_connected, pc_connected, streaming=False, state='stopped', crazyflie=True, host=None):
         button = mock.Mock()
         fake = SimpleNamespace(streamButton=button, _deck_connected=deck_connected, _pc_connected=pc_connected,
-                               _isConnected=crazyflie, _streaming=streaming,
+                               _isConnected=crazyflie, _streaming=streaming, _stream_host=host,
                                _stream_controller=mock.Mock(**{'state.return_value': state}))
-        tab_module.WifiCameraTab._update_stream_button(fake)
+        tab_module.WifiCameraTab._update_stream_button_state(fake)
         tip = button.setToolTip.call_args.args[0] if button.setToolTip.called else ''
         return button.setEnabled.call_args.args[0], tip
 
@@ -151,6 +160,11 @@ class StreamButtonTest(unittest.TestCase):
 
     def test_enabled_when_both_are_on_the_network(self):
         self.assertTrue(self.button(True, True)[0])
+
+    def test_enabled_with_an_address_that_was_typed(self):
+        enabled, tip = self.button(False, False, crazyflie=False, host='192.168.6.72')
+        self.assertTrue(enabled)
+        self.assertIn('192.168.6.72', tip)
 
     def test_enabled_to_stop_the_video_whatever_the_status_says(self):
         self.assertTrue(self.button(False, False, streaming=True, state='streaming')[0])
@@ -189,15 +203,51 @@ class NotConnectedTest(unittest.TestCase):
         t = self.tab
         self.assertEqual(t.videoPlaceholderTitleLabel.text(), tab_module.NOT_CONNECTED_TITLE)
         self.assertEqual(t.videoPlaceholderHintLabel.text(), tab_module.NOT_CONNECTED_HINT)
+        self.assertTrue(t.wifiSettingsButton.isHidden())             # nothing to open without a Crazyflie
         self.assertTrue(t.wifiDeckLabel.isHidden() and t.wifiPcLabel.isHidden())
 
-    def test_the_settings_and_the_flight_box_are_off_with_a_reason(self):
+    def test_the_settings_can_be_looked_at_but_not_changed(self):
         t = self.tab
-        self.assertFalse(t.cameraSettingsBox.isEnabled())
+        panel = t._camera_panel
+        self.assertTrue(t.cameraSettingsBox.isEnabled())            # the sections open and the info icons work
         self.assertEqual(t.cameraSettingsBox.toolTip(), tab_module.SETTINGS_NOT_CONNECTED_TIP)
+        for name in ('framing', 'framing_resolution', 'auto_exposure', 'color_mode', 'sharpness'):
+            row = panel._rows[name]
+            if row.property('unavailable'):
+                continue
+            controls = [c for c in row.findChildren(QAbstractButton) + row.findChildren(QAbstractSlider)
+                        + row.findChildren(QAbstractSpinBox) + row.findChildren(QComboBox)
+                        if not isinstance(c, InfoLabel)]
+            self.assertTrue(controls, name)
+            self.assertFalse(any(c.isEnabled() for c in controls), name)
+            self.assertEqual(row.toolTip(), tab_module.SETTINGS_NOT_CONNECTED_TIP, name)
+
+    def test_the_sections_open_while_the_settings_are_locked(self):
+        accordion = self.tab._camera_panel._accordion
+        toggles = [w for w in accordion.findChildren(QToolButton) if w.isCheckable()]
+        self.assertTrue(toggles)
+        for toggle in toggles:
+            self.assertTrue(toggle.isEnabled())
+        toggles[0].setChecked(True)
+        self.assertTrue(toggles[0].isChecked())
+
+    def test_the_flight_box_is_off_with_a_reason(self):
+        t = self.tab
         t._update_flight_commander(False)
         self.assertEqual(t.commanderBox.toolTip(), tab_module.FLIGHT_NOT_CONNECTED_TIP)
         self.assertFalse(t.commanderTakeOffButton.isEnabled())
+
+    def test_the_strip_says_that_there_is_no_crazyflie(self):
+        self.assertEqual(self.tab.connectionStatusLabel.text(), 'Not connected to a Crazyflie')
+
+    def test_the_message_is_centered_and_the_checklist_is_not(self):
+        t = self.tab
+        self.assertEqual(t.videoPlaceholderTitleLabel.alignment() & Qt.AlignmentFlag.AlignHCenter,
+                         Qt.AlignmentFlag.AlignHCenter)
+        t._isConnected = True
+        t._update_camera_status()
+        self.assertEqual(t.videoPlaceholderTitleLabel.alignment() & Qt.AlignmentFlag.AlignHCenter,
+                         Qt.AlignmentFlag(0))
 
     def test_the_stream_button_says_why_it_is_off(self):
         t = self.tab
@@ -216,7 +266,7 @@ class NotConnectedTest(unittest.TestCase):
         t = self.tab
         t._isConnected = True
         t._camera_deck_availability_changed(True)
-        self.assertTrue(t.cameraSettingsBox.isEnabled())
+        self.assertTrue(t._camera_panel._rows['auto_exposure'].isEnabled())
         self.assertEqual(t.cameraSettingsBox.toolTip(), '')
         t._camera_deck_availability_changed(False)
         self.assertEqual(t.cameraSettingsBox.toolTip(), tab_module.SETTINGS_NO_DECK_TIP)
@@ -224,8 +274,135 @@ class NotConnectedTest(unittest.TestCase):
         t._camera_deck_availability_changed(False)
         self.assertEqual(t.cameraSettingsBox.toolTip(), tab_module.SETTINGS_NOT_CONNECTED_TIP)
 
+    def test_the_setup_hint_has_a_button_to_the_wifi_dialog(self):
+        t = self.tab
+        t._isConnected = True
+        t._update_camera_status()
+        asked = []
+        t.wifiSettingsRequested.connect(lambda: asked.append(True))
+        self.assertFalse(t.wifiSettingsButton.isHidden())
+        self.assertEqual(t.wifiSettingsButton.text(), 'Connect to Wifi Camera')
+        t.wifiSettingsButton.click()
+        self.assertEqual(asked, [True])
+
+    def test_the_button_is_dark_to_suit_the_video_area(self):
+        style = self.tab.wifiSettingsButton.styleSheet()
+        self.assertEqual(style, tab_module.STYLE_DARK_BUTTON)
+        self.assertIn('#d0d0d0', style)
+
+    def test_the_message_that_the_deck_does_not_answer_has_the_button_too(self):
+        from cfclient.ui.camera_stream_controller import NO_ANSWER_MESSAGE
+        t = self.tab
+        t._isConnected = True
+        t._stream_state_changed('error', NO_ANSWER_MESSAGE)
+        self.assertFalse(t.wifiSettingsButton.isHidden())
+        t._stream_state_changed('error', 'Could not reach the camera deck: Network is unreachable')
+        self.assertTrue(t.wifiSettingsButton.isHidden())
+
+    def test_the_button_goes_when_the_message_does(self):
+        t = self.tab
+        t._isConnected = True
+        t._update_camera_status()
+        t._deck_connected = t._pc_connected = True
+        t._update_camera_status()
+        self.assertTrue(t.wifiSettingsButton.isHidden())
+
+    def test_a_typed_address_makes_the_video_possible_without_the_deck_telling_it(self):
+        t = self.tab
+        self.assertFalse(t.streamButton.isEnabled())
+        self.assertTrue(t.set_stream_host(' 192.168.6.72 '))
+        self.assertTrue(t.streamButton.isEnabled())
+        self.assertEqual(t._deck_address(), '192.168.6.72')
+        self.assertIn('192.168.6.72', t.videoPlaceholderHintLabel.text())
+        self.assertIn('192.168.6.72', t.addressButton.toolTip())
+        self.assertTrue(t.set_stream_host(''))                      # empty goes back to the deck's own address
+        self.assertFalse(t.streamButton.isEnabled())
+        self.assertIsNone(t._deck_address())
+
+    def test_an_address_that_is_not_one_is_refused_and_nothing_changes(self):
+        t = self.tab
+        t.set_stream_host('192.168.6.72')
+        for bad in ('bccam-0f4696.local', '300.1.1.1', '192.168.6', 'hello'):
+            self.assertFalse(t.set_stream_host(bad), bad)
+        self.assertEqual(t._deck_address(), '192.168.6.72')
+
+    def test_the_address_cannot_be_changed_while_the_video_runs(self):
+        t = self.tab
+        t._streaming = True
+        t._update_stream_button()
+        self.assertFalse(t.addressButton.isEnabled())
+        t._streaming = False
+        t._update_stream_button()
+        self.assertTrue(t.addressButton.isEnabled())
+
     def test_a_video_that_runs_can_be_stopped_without_a_crazyflie(self):
         t = self.tab
         t._streaming = True
         t._update_stream_button()
         self.assertTrue(t.streamButton.isEnabled())
+
+
+def _dark_palette():
+    from PyQt6.QtGui import QColor, QPalette
+    palette = QPalette()
+    palette.setColor(QPalette.ColorRole.Window, QColor('#2b2b2b'))
+    palette.setColor(QPalette.ColorRole.ButtonText, QColor('#f0f0f0'))
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, QColor('#707070'))
+    return palette
+
+
+def _icon_lightness(button):
+    """The lightness of the most opaque pixel of the icon of a button"""
+    image = button.icon().pixmap(16, 16).toImage()
+    best = max(((image.pixelColor(x, y) for x in range(image.width()) for y in range(image.height()))),
+               key=lambda c: c.alpha())
+    return best.lightness()
+
+
+class ThemeIconsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.tab = tab_module.WifiCameraTab(mock.MagicMock())
+        for button in (self.tab.commanderUpButton, self.tab.commanderYawLeftButton, self.tab.recordButton):
+            button.setEnabled(True)
+
+    def tearDown(self):
+        self.tab._shutdown()
+
+    def buttons(self):
+        t = self.tab
+        return (t.commanderUpButton, t.commanderDownButton, t.commanderYawLeftButton, t.commanderYawRightButton,
+                t.recordButton)
+
+    def test_on_a_dark_theme_the_icons_are_light(self):
+        self.tab.setPalette(_dark_palette())
+        for button in self.buttons():
+            self.assertGreater(_icon_lightness(button), 200, button.objectName())
+
+    def test_on_a_light_theme_they_are_dark_as_before(self):
+        from PyQt6.QtGui import QColor, QPalette
+        palette = QPalette()
+        palette.setColor(QPalette.ColorRole.Window, QColor('#efefef'))
+        self.tab.setPalette(palette)
+        for button in self.buttons():
+            self.assertLess(_icon_lightness(button), 60, button.objectName())
+
+    def test_the_icons_follow_a_change_of_theme_while_the_client_runs(self):
+        from PyQt6.QtGui import QColor, QPalette
+        self.tab.setPalette(_dark_palette())
+        self.assertGreater(_icon_lightness(self.tab.commanderUpButton), 200)
+        light = QPalette()
+        light.setColor(QPalette.ColorRole.Window, QColor('#efefef'))
+        self.tab.setPalette(light)
+        self.assertLess(_icon_lightness(self.tab.commanderUpButton), 100)
+
+    def test_the_colors_of_a_light_theme_are_the_chosen_ones(self):
+        from PyQt6.QtGui import QColor, QPalette
+        palette = QPalette()
+        palette.setColor(QPalette.ColorRole.Window, QColor('#ffffff'))
+        widget = mock.Mock(**{'palette.return_value': palette})
+        self.assertEqual(tab_module.theme_icon_colors(widget),
+                         (tab_module.COLOR_ICON_ENABLED, tab_module.COLOR_ICON_DISABLED))
