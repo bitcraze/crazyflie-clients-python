@@ -41,21 +41,26 @@ from PyQt6.QtWidgets import (QComboBox, QGraphicsOpacityEffect, QGridLayout, QHB
 from cfclient.ui.widgets.accordion import Accordion
 from cfclient.ui.widgets.info_label import InfoLabel
 from cfclient.ui.widgets.segmented_control import Segment, SegmentedControl
-from cfclient.utils.camera_deck import (CROP_HEIGHT_STEP, CROP_POSITION_STEP, CROP_WIDTH_STEP, EXPOSURE_MAX_US,
-                                        EXPOSURE_MIN_US, GAIN_MAX, VIEW_HEIGHT,
-                                        VIEW_WIDTH, Framing, valid_scales)
-from cfclient.utils.crop_selection import MIN_CROP_HEIGHT, MIN_CROP_WIDTH, crop_to_selection, selection_to_crop
+from cfclient.utils.camera_deck import (AE_DEFAULTS, AE_PERIODS_MAX, AE_PERIODS_MIN, AE_RANGE_MAX, AE_SPEED_MAX,
+                                        AE_TARGET_MAX, AE_ZONE_COUNT, AE_ZONE_WEIGHT_MAX, CROP_HEIGHT_STEP,
+                                        CROP_POSITION_STEP, CROP_WIDTH_STEP, DEFAULT_FRAMING, EXPOSURE_MAX_US,
+                                        EXPOSURE_MIN_US, GAIN_ANALOG_MAX, GAIN_ANALOG_MIN, GAIN_ANALOG_UNIT,
+                                        GAIN_DIGITAL_VALUES, GAIN_MAX, VIEW_HEIGHT, VIEW_WIDTH, crop_steps,
+                                        valid_scales)
+from cfclient.utils.crop_selection import crop_to_selection, min_crop, selection_to_crop
 
 __author__ = 'Bitcraze AB'
 __all__ = ['CameraSettingsPanel']
 
 # The crop window is measured in the 1280 x 720 view of the sensor, (0, 0) is the top left corner. The position is
 # even, the width a multiple of 16 and the height of 8 (more when the picture is scaled down), see camera_deck.py
-DEFAULT_CROP = tuple(Framing.default().crop)
+DEFAULT_CROP = tuple(DEFAULT_FRAMING.crop)
 # The options are fractions of the crop window, so say that, a percentage reads as a share of the sensor
 SELECT_AREA_TIP = 'Drag a box on the video to choose the crop window. Esc or a right click cancels.'
 SELECT_AREA_NEEDS_VIDEO = 'Start the video to choose the crop window on it.'
 OUTPUT_SCALE_NAMES = {1: 'same as crop', 2: '\u00bd of crop', 3: '\u2153 of crop', 4: '\u00bc of crop'}
+# When columns or rows are skipped or binned the picture is smaller than the crop to start with
+OUTPUT_SCALE_NAMES_REDUCED = {1: 'not scaled', 2: '\u00bd scale', 3: '\u2153 scale', 4: '\u00bc scale'}
 CROP_TOOLTIPS = {
     'X': 'Where the window starts from the left edge of the view, in pixels (even numbers)',
     'Y': 'Where the window starts from the top edge of the view, in pixels (even numbers)',
@@ -72,9 +77,14 @@ FRAME_RATE_LIMITS = [None, 30, 15, 10, 5]
 WB_GAIN_RANGE = (50, int(GAIN_MAX * 100))
 # What the deck has so far, see camera_api.c of the firmware. The controls for the others are greyed out until it does,
 # take the name out when a setting has been added to the firmware and the client.
-UNAVAILABLE_SETTINGS = ('gain', 'saturation', 'sharpness', 'lens_shading_correction')
+UNAVAILABLE_SETTINGS = ('saturation', 'sharpness', 'lens_shading_correction')
 UNAVAILABLE_TOOLTIP = 'Not available in this firmware yet'
 MESSAGE_SECONDS = 8
+STORE_SAVE_TIP = ('Store the settings the deck has now in the Crazyflie, which sets them each time the deck comes up. '
+                  'Only what is not the default is stored.')
+STORE_RESET_TIP = 'Delete what is stored in the Crazyflie and set the defaults on the deck now'
+STORE_IMPORT_TIP = 'Set the settings of a file on the deck, and store them in the Crazyflie if you want'
+STORE_EXPORT_TIP = 'Write the settings the deck has now to a file'
 DISABLED_OPACITY = 0.4
 SCROLLBAR_GAP = 10
 
@@ -102,6 +112,33 @@ INFO_CROP = _info(
     ['The video restarts briefly when this changes.',
      'The position is even, the width a multiple of 16 and the height a multiple of 8. Other values snap to '
      'the nearest.'])
+INFO_ORIENTATION = _info(
+    'Mirror swaps left and right, flip swaps top and bottom. Both are off for the upright picture, turn them on '
+    'when the camera deck is mounted the other way up or looks into a mirror.',
+    ['Crop window: it is taken after mirroring and flipping, so the same window can show another part of the '
+     'scene when either one changes.',
+     'Recordings and screenshots: they show the picture as it is sent.'],
+    ['Both on is the same as turning the picture half a turn.'])
+INFO_SKIP = _info(
+    'The sensor reads only every 2nd, 3rd or 4th column or row of the crop window and leaves the others out, so '
+    'the picture is smaller with the same field of view. Columns and rows are set apart.',
+    ['Frame rate: skipping rows makes the sensor read less, so the camera can send more frames per second.',
+     'Detail: what is left out is lost, thin lines can look jagged. Binning blends instead, so it looks smoother.',
+     'Crop window: its width and height have to be multiples of 16 and 8 times the skip (and the binning), so '
+     'they are rounded to those.',
+     'Scaled output resolution: it is smaller still by the factor chosen there.'],
+    ['Skipping only columns or only rows changes the proportions of the picture.',
+     'Skipping columns is not possible together with binning.',
+     'The video restarts briefly when this changes.'])
+INFO_BINNING = _info(
+    'The sensor blends every two neighbouring columns into one, so the picture is half as wide with the same '
+    'field of view, and less noisy than when columns are skipped.',
+    ['Crop window: its width has to be a multiple of 32, and the sizes on offer follow it.',
+     'Skip: columns cannot be skipped at the same time, rows can. Binning takes columns only, so skipping rows '
+     'by 2 as well keeps the proportions.',
+     'Scaled output resolution: a quarter needs the crop to start at a multiple of 16.'],
+    ['The picture is narrower than it is tall in proportion unless rows are skipped by 2.',
+     'The video restarts briefly when this changes.'])
 # S07
 INFO_RESOLUTION = _info(
     'Shrinks the picture the deck sends, with the same field of view. The options are the crop window at '
@@ -130,10 +167,51 @@ INFO_EXPOSURE_TIME = _info(
      'Only used with manual exposure.'])
 # S15
 INFO_GAIN = _info(
-    'Amplifies the signal after the light is collected, like turning up the volume. It adds no light.',
+    'Amplifies the signal of the sensor before the picture is made, like turning up the volume. It adds no light.',
     ['Brightness: brightens a dark picture without extra motion blur.',
      'Noise: the noise is amplified too, so the picture gets grainy.'],
-    ['Only used with manual exposure.'])
+    ['Only used with manual exposure.',
+     'The sensor has the gains in steps, so the value you set is rounded to the nearest one.'])
+INFO_GAIN_DIGITAL = _info(
+    'Amplifies the finished picture by 1, 2 or 4 times. Like the analog gain it adds no light.',
+    ['Brightness: brightens a picture that the analog gain cannot brighten enough.',
+     'Noise: the noise is amplified too, and the steps are coarse.'],
+    ['Only used with manual exposure.', 'Use the analog gain first.'])
+INFO_AE_TARGET = _info(
+    'The brightness, from 0 to 255, that auto exposure tries to give the picture.',
+    ['Picture: a higher target gives a brighter picture.',
+     'Exposure and gain: a brighter picture needs a longer exposure or more gain, which gives more blur or grain.'],
+    ['Only used with auto exposure.',
+     'The brightness that the camera measures now is shown above, also with manual exposure.'])
+INFO_AE_SPEED = _info(
+    'How quickly auto exposure reacts when the light changes: 0 is the slowest and 15 the fastest.',
+    ['Fast: the picture follows the light quickly, and can jump in brightness.',
+     'Slow: a steadier picture, which is slower to catch up.'],
+    ['Only used with auto exposure.', 'It is the scale of the sensor itself.'])
+INFO_AE_DETECT = _info(
+    'How far the brightness has to be from the target before auto exposure starts to adjust.',
+    ['Small: it reacts to small changes, so it adjusts more often.',
+     'Large: it ignores small changes, so the picture is steadier but can stay further from the target.'],
+    ['Only used with auto exposure.'])
+INFO_AE_CONVERGE = _info(
+    'How close to the target the brightness has to get before auto exposure stops adjusting.',
+    ['Small: it adjusts until it is close to the target, which can take longer.',
+     'Large: it stops earlier, which is steadier but less exact.'],
+    ['Only used with auto exposure.',
+     'A range wider than the one above is accepted, and then it decides both.'])
+INFO_AE_PERIODS = _info(
+    'The longest exposure that auto exposure may use, in flicker periods of the mains: 10 ms at 50 Hz and 8.3 ms at '
+    '60 Hz, also when anti-flicker is off.',
+    ['Motion blur: a shorter limit gives less blur, but more gain (grain) in the dark.',
+     'Frame rate: a long exposure lowers it.'],
+    ['Only used with auto exposure.',
+     'Whole periods only, so the limit cannot bring back the flicker bands when anti-flicker is on.'])
+INFO_AE_ZONES = _info(
+    'Auto exposure measures the brightness in a grid of 4 x 4 zones. A zone with a higher weight counts more, and 0 '
+    'leaves it out. Click a zone to raise its weight, right click to lower it.',
+    ['Picture: what counts is exposed right, for example the middle, or the ground and not the sky.'],
+    ['Only used with auto exposure.', 'Only the ratio between the weights counts, and at least one zone has to count.',
+     'For a crop narrower than 256 pixels the grid lies over lines that are wider than the picture.'])
 # S23
 INFO_ANTI_FLICKER = _info(
     'Mains-powered lights pulse, which shows as dark bands in the picture. Anti-flicker keeps the '
@@ -205,6 +283,61 @@ INFO_LENS_SHADING = _info(
      'Noise: it becomes more visible in the corners.'],
     ['The correction has to be calibrated for each lens: a wrong calibration gives over-bright corners '
      'or colored edges.'])
+
+
+class ZoneGrid(QWidget):
+    """The metering zones of auto exposure: a grid of 4 x 4 buttons that show the weight of a zone, 0 to 3. A click
+    raises the weight, a right click lowers it, and a zone that counts more is shown darker."""
+
+    changed = pyqtSignal(object)
+    SIDE = 4
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._weights = [1] * AE_ZONE_COUNT
+        self._buttons = []
+        grid = QGridLayout(self)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(3)
+        for index in range(AE_ZONE_COUNT):
+            button = QPushButton()
+            button.setFixedHeight(26)
+            button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            button.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            button.clicked.connect(lambda _, i=index: self._step(i, 1))
+            button.customContextMenuRequested.connect(lambda _, i=index: self._step(i, -1))
+            grid.addWidget(button, *divmod(index, self.SIDE))
+            self._buttons.append(button)
+        self._show()
+
+    def weights(self):
+        return tuple(self._weights)
+
+    def set_weights(self, weights):
+        """Show the weights, nothing is announced"""
+        self._weights = [min(max(int(weight), 0), AE_ZONE_WEIGHT_MAX) for weight in weights]
+        self._show()
+
+    def _step(self, index, direction):
+        weight = (self._weights[index] + direction) % (AE_ZONE_WEIGHT_MAX + 1)
+        weights = list(self._weights)
+        weights[index] = weight
+        if not any(weights):
+            return          # the deck refuses all zones at 0, so the last one that counts stays
+        self._weights = weights
+        self._show()
+        self.changed.emit(self.weights())
+
+    def _show(self):
+        for button, weight in zip(self._buttons, self._weights):
+            button.setText(str(weight))
+            # A tint that gets stronger with the weight, which is the same on a light and a dark theme
+            # A border for every zone, so that one at 0 is still a button
+            button.setStyleSheet('QPushButton { background-color: rgba(70, 130, 220, %d%%);'
+                                 ' border: 1px solid rgba(128, 128, 128, 140); border-radius: 3px; }'
+                                 % round(100 * weight / AE_ZONE_WEIGHT_MAX * 0.7))
+            button.setToolTip('Weight %d of %d. Click to raise it, right click to lower it.'
+                              % (weight, AE_ZONE_WEIGHT_MAX))
 
 
 def _wrap(layout):
@@ -285,6 +418,14 @@ def _label(text, info=None):
     return row
 
 
+def _subheading(text, tip):
+    """The title of a group of rows inside a section. The tip says when the group is used."""
+    label = QLabel(text)
+    label.setToolTip(tip)
+    label.setContentsMargins(0, 6, 0, 0)
+    return label
+
+
 def _current_text(control):
     """The text of the selected segment of a control made by CameraSettingsPanel._segmented"""
     return control.texts[control.current_index()]
@@ -311,6 +452,11 @@ class CameraSettingsPanel(QWidget):
     settingChanged = pyqtSignal(str, object)
     # The user wants to choose the crop window on the video (True), or does not any more (False)
     selectAreaToggled = pyqtSignal(bool)
+    # The buttons of the saved settings, the tab asks the user what it needs to and does it
+    saveRequested = pyqtSignal()
+    importRequested = pyqtSignal()
+    exportRequested = pyqtSignal()
+    resetRequested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -323,16 +469,24 @@ class CameraSettingsPanel(QWidget):
         self._unavailable = set(UNAVAILABLE_SETTINGS)
         self._set_framing = None
         self._select_button = None
+        self._scales = {}         # setting name -> the factor from the value of the setting to the slider
+        self._brightness = None   # what auto exposure measures now, None until it has been read
+        self._zone_grid = None
         self._current_crop = lambda: DEFAULT_CROP
+        self._current_steps = lambda: (CROP_WIDTH_STEP, CROP_HEIGHT_STEP)
         self._apply_crop = None
         self._locked = False
         self._lock_tip = ''
+        self._store_busy = False
+        self._store_buttons = []
+        self._store_label = None
 
         self._accordion = Accordion()
         self._add_framing()
         self._add_exposure()
         self._add_colour()
         self._add_image_quality()
+        self._store_bar = self._saved_settings_bar()
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -356,6 +510,7 @@ class CameraSettingsPanel(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self._store_bar)
         layout.addWidget(self._message)
         layout.addWidget(scroll)
         self.set_unavailable(())
@@ -380,13 +535,13 @@ class CameraSettingsPanel(QWidget):
         """A box drawn on the picture as the deck will make it: the box (x, y, width, height, in pixels of the
         picture) and a text for its size. For showing it while it is drawn."""
         crop = self._current_crop()
-        window = selection_to_crop(rect, picture_size, crop)
+        window = selection_to_crop(rect, picture_size, crop, self._current_steps())
         return crop_to_selection(window, picture_size, crop), '%d x %d' % window[2:]
 
     def apply_selection(self, rect, picture_size):
         """Use a box drawn on the picture as the crop window. Nothing happens if it is the window that is set."""
         crop = self._current_crop()
-        window = selection_to_crop(rect, picture_size, crop)
+        window = selection_to_crop(rect, picture_size, crop, self._current_steps())
         if window != crop and self._apply_crop is not None:
             self._apply_crop(window)
 
@@ -439,14 +594,26 @@ class CameraSettingsPanel(QWidget):
             control.setValue(exposure_position(value))
         elif name == 'frame_rate':
             self._frame_rate_label.setText('Now %d fps' % value)
+        elif name == 'ae_brightness':
+            self._brightness = value
+            self._update_brightness_text()
+        elif name == 'ae_zones':
+            self._zone_grid.set_weights(value)
+            self._refresh_tuning()
         elif name == 'max_frame_rate' and control is not None:
             # A limit that is not on offer, set by something else, is shown as the nearest one
             nearest = min(control.values, key=lambda limit: abs((limit or 1000) - (value or 1000)))
             control.set_current_index(control.values.index(nearest))
         elif name in ('wb_gain_red', 'wb_gain_blue'):
             control.setValue(min(max(round(value * 100), WB_GAIN_RANGE[0]), WB_GAIN_RANGE[1]))
+        elif isinstance(control, QSlider):
+            control.setValue(round(value * self._scales.get(name, 1)))
         elif control is not None and value in control.values:
             control.set_current_index(control.values.index(value))
+
+    def _refresh_tuning(self):
+        for refresh in self._refreshers:
+            refresh()
 
     def show_message(self, text):
         """A short message about a problem, which goes away after a while"""
@@ -468,12 +635,14 @@ class CameraSettingsPanel(QWidget):
         if not self._loading:
             self.settingChanged.emit(name, value)
 
-    def _segmented(self, name, options, values=None):
+    def _segmented(self, name, options, values=None, emit=True):
+        """emit is False for a control whose change is told by the code that makes it"""
         control = SegmentedControl()
         control.set_segments([Segment(text) for text in options])
         control.texts = list(options)  # for current_text(), the control only knows the index
         values = values if values is not None else options
-        control.currentIndexChanged.connect(lambda i: self._emit(name, values[i]))
+        if emit:
+            control.currentIndexChanged.connect(lambda i: self._emit(name, values[i]))
         control.values = list(values)  # to set it from a value of the setting
         self._controls[name] = control
         return control
@@ -504,6 +673,7 @@ class CameraSettingsPanel(QWidget):
 
         slider.valueChanged.connect(changed)
         self._controls[name] = slider
+        self._scales[name] = scale
         return _wrap(column), slider
 
     def _add_framing(self):
@@ -511,9 +681,10 @@ class CameraSettingsPanel(QWidget):
 
         # Two per row, four in a row is too wide for the panel with some themes and fonts
         spin_boxes = []
-        steps = (CROP_POSITION_STEP, CROP_POSITION_STEP, CROP_WIDTH_STEP, CROP_HEIGHT_STEP)
         crop = QGridLayout()
-        for index, (label, value, step) in enumerate(zip(('X', 'Y', 'W', 'H'), DEFAULT_CROP, steps)):
+        for index, (label, value, step) in enumerate(zip(('X', 'Y', 'W', 'H'), DEFAULT_CROP,
+                                                         (CROP_POSITION_STEP, CROP_POSITION_STEP, CROP_WIDTH_STEP,
+                                                          CROP_HEIGHT_STEP))):
             box = QSpinBox()
             box.setSingleStep(step)
             box.setRange(0, VIEW_WIDTH)
@@ -533,7 +704,7 @@ class CameraSettingsPanel(QWidget):
         x, y, w, h = spin_boxes
 
         reset = QPushButton('Reset')
-        reset.setToolTip('Go back to the default window, %d x %d' % DEFAULT_CROP[2:])
+        reset.setToolTip('Go back to the whole view, %d x %d, with nothing skipped or binned' % DEFAULT_CROP[2:])
         reset.setCursor(Qt.CursorShape.PointingHandCursor)
         select = QPushButton('Select area')
         select.setObjectName('selectAreaButton')
@@ -559,6 +730,40 @@ class CameraSettingsPanel(QWidget):
         resolution_row = _stacked_row('Scaled output resolution', resolution, INFO_RESOLUTION)
         section.content_layout.addWidget(resolution_row)
         self._rows['framing_resolution'] = resolution_row
+
+        # What the sensor leaves out or blends before the picture is made. Binning of columns and skipping of columns
+        # cannot go together, which is shown by turning the other one off.
+        skip_x = self._segmented('skip_x', ['1\u00d7', '2\u00d7', '3\u00d7', '4\u00d7'], [1, 2, 3, 4], emit=False)
+        skip_y = self._segmented('skip_y', ['1\u00d7', '2\u00d7', '3\u00d7', '4\u00d7'], [1, 2, 3, 4], emit=False)
+        bin_x = self._segmented('binning_x', ['Off', '2\u00d7'], [1, 2], emit=False)
+        skip_x_row = _inline_row('Skip columns', skip_x, INFO_SKIP)
+        skip_y_row = _inline_row('Skip rows', skip_y, INFO_SKIP)
+        bin_x_row = _inline_row('Bin columns', bin_x, INFO_BINNING)
+        for name, row in (('skip_x', skip_x_row), ('skip_y', skip_y_row), ('binning_x', bin_x_row)):
+            self._rows[name] = row
+            section.content_layout.addWidget(row)
+
+        def factors():
+            return ((skip_x.values[skip_x.current_index()], skip_y.values[skip_y.current_index()]),
+                    (bin_x.values[bin_x.current_index()], 1))
+
+        def steps():
+            """The steps of X, Y, W and H"""
+            return (CROP_POSITION_STEP, CROP_POSITION_STEP) + crop_steps(*factors())
+
+        def update_exclusive():
+            skip, binning = factors()
+            _set_row_enabled(skip_x_row, binning[0] == 1)
+            _set_row_enabled(bin_x_row, skip[0] == 1)
+            if not self._locked:
+                _set_row_tooltip(skip_x_row, 'Not together with binning of columns' if binning[0] == 2 else '')
+                _set_row_tooltip(bin_x_row, 'Not together with skipping of columns' if skip[0] > 1 else '')
+
+        for name, text in (('mirror', 'Mirror'), ('flip', 'Flip')):
+            control = self._segmented(name, ['Off', 'On'], [False, True])
+            row = _inline_row(text, control, INFO_ORIENTATION)
+            self._rows[name] = row
+            section.content_layout.addWidget(row)
         # The picture is scaled down by a whole number, the same on both axes to keep its proportions. Only the
         # numbers that the window size allows are offered, as the deck turns down the others.
 
@@ -567,17 +772,22 @@ class CameraSettingsPanel(QWidget):
             inside the view"""
             for box in spin_boxes:
                 box.blockSignals(True)
-            values = [(box.value() + step // 2) // step * step for box, step in zip(spin_boxes, steps)]
-            left = min(values[0], VIEW_WIDTH - MIN_CROP_WIDTH)
-            top = min(values[1], VIEW_HEIGHT - MIN_CROP_HEIGHT)
-            max_width = (VIEW_WIDTH - left) // CROP_WIDTH_STEP * CROP_WIDTH_STEP
-            max_height = (VIEW_HEIGHT - top) // CROP_HEIGHT_STEP * CROP_HEIGHT_STEP
-            width = min(max(values[2], MIN_CROP_WIDTH), max_width)
-            height = min(max(values[3], MIN_CROP_HEIGHT), max_height)
-            x.setRange(0, VIEW_WIDTH - MIN_CROP_WIDTH)
-            y.setRange(0, VIEW_HEIGHT - MIN_CROP_HEIGHT)
-            w.setRange(MIN_CROP_WIDTH, max_width)
-            h.setRange(MIN_CROP_HEIGHT, max_height)
+            current = steps()
+            step_width, step_height = current[2:]
+            least_width, least_height = min_crop(current[2:])
+            values = [(box.value() + step // 2) // step * step for box, step in zip(spin_boxes, current)]
+            left = min(values[0], VIEW_WIDTH - least_width)
+            top = min(values[1], VIEW_HEIGHT - least_height)
+            max_width = (VIEW_WIDTH - left) // step_width * step_width
+            max_height = (VIEW_HEIGHT - top) // step_height * step_height
+            width = min(max(values[2], least_width), max_width)
+            height = min(max(values[3], least_height), max_height)
+            x.setRange(0, VIEW_WIDTH - least_width)
+            y.setRange(0, VIEW_HEIGHT - least_height)
+            w.setRange(least_width, max_width)
+            h.setRange(least_height, max_height)
+            for box, step in zip((w, h), (step_width, step_height)):
+                box.setSingleStep(step)
             for box, value in zip(spin_boxes, (left, top, width, height)):
                 box.setValue(value)
             for box in spin_boxes:
@@ -585,12 +795,15 @@ class CameraSettingsPanel(QWidget):
 
         def update_resolutions():
             previous = resolution.currentData() or 1
-            scales = valid_scales(w.value(), h.value())
+            skip, binning = factors()
+            scales = valid_scales(w.value(), h.value(), skip, binning, x.value())
+            full = (w.value() // (skip[0] * binning[0]), h.value() // (skip[1] * binning[1]))
+            names = OUTPUT_SCALE_NAMES if full == (w.value(), h.value()) else OUTPUT_SCALE_NAMES_REDUCED
             resolution.blockSignals(True)
             resolution.clear()
             for scale in scales:
-                size = (w.value() // scale, h.value() // scale)
-                resolution.addItem('%d x %d  (%s)' % (size + (OUTPUT_SCALE_NAMES[scale],)), scale)
+                size = (full[0] // scale, full[1] // scale)
+                resolution.addItem('%d x %d  (%s)' % (size + (names[scale],)), scale)
             resolution.setCurrentIndex(max(0, scales.index(previous) if previous in scales else 0))
             resolution.blockSignals(False)
 
@@ -598,15 +811,28 @@ class CameraSettingsPanel(QWidget):
             scale = resolution.currentData()
             if scale is None:
                 return
-            section.set_summary('%d x %d' % (w.value() // scale, h.value() // scale))
-            # The crop window and the scale are set together, so they are told together
-            self._emit('framing', (tuple(b.value() for b in spin_boxes), scale))
+            show_summary()
+            # The crop window, the scale, the skip and the binning are set together, so they are told together
+            self._emit('framing', (tuple(b.value() for b in spin_boxes), scale) + factors())
+
+        def show_summary():
+            skip, binning = factors()
+            scale = resolution.currentData() or 1
+            section.set_summary('%d x %d' % (w.value() // (skip[0] * binning[0] * scale),
+                                             h.value() // (skip[1] * binning[1] * scale)))
+
+        def is_default():
+            return tuple(b.value() for b in spin_boxes) == DEFAULT_CROP and factors() == ((1, 1), (1, 1))
 
         def crop_changed(_=None):
             update_limits()
             update_resolutions()
-            reset.setEnabled(tuple(b.value() for b in spin_boxes) != DEFAULT_CROP)
+            reset.setEnabled(not is_default())
             announce_framing()
+
+        def factors_changed(_=None):
+            update_exclusive()
+            crop_changed()
 
         def apply_crop(window):
             """Set a window and tell the deck, as when the numbers are typed"""
@@ -618,6 +844,9 @@ class CameraSettingsPanel(QWidget):
             crop_changed()
 
         def reset_crop():
+            for control in (skip_x, skip_y, bin_x):
+                control.set_current_index(0, emit=False)
+            update_exclusive()
             apply_crop(DEFAULT_CROP)
 
         def set_framing(framing):
@@ -627,12 +856,15 @@ class CameraSettingsPanel(QWidget):
                 box.setRange(0, VIEW_WIDTH)  # the limits depend on the old window
                 box.setValue(value)
                 box.blockSignals(False)
+            for control, value in ((skip_x, framing.skip[0]), (skip_y, framing.skip[1]), (bin_x, framing.binning[0])):
+                if value in control.values:
+                    control.set_current_index(control.values.index(value), emit=False)
+            update_exclusive()
             update_limits()
             scale = framing.scale[0] if framing.scale[0] == framing.scale[1] else 1
             update_resolutions_to(scale)
-            reset.setEnabled(tuple(b.value() for b in spin_boxes) != DEFAULT_CROP)
-            size = (w.value() // resolution.currentData(), h.value() // resolution.currentData())
-            section.set_summary('%d x %d' % size)
+            reset.setEnabled(not is_default())
+            show_summary()
 
         def update_resolutions_to(scale):
             update_resolutions()
@@ -644,11 +876,16 @@ class CameraSettingsPanel(QWidget):
         self._set_framing = set_framing
         self._apply_crop = apply_crop
         self._current_crop = lambda: tuple(b.value() for b in spin_boxes)
+        self._current_steps = lambda: steps()[2:]
+        self._refreshers.append(update_exclusive)
 
+        update_exclusive()
         update_limits()
         update_resolutions()
         reset.setEnabled(False)
-        section.set_summary('%d x %d' % (w.value() // resolution.currentData(), h.value() // resolution.currentData()))
+        show_summary()
+        for control in (skip_x, skip_y, bin_x):
+            control.currentIndexChanged.connect(factors_changed)
         for box in spin_boxes:
             box.valueChanged.connect(crop_changed)
         reset.clicked.connect(reset_crop)
@@ -658,32 +895,7 @@ class CameraSettingsPanel(QWidget):
         section = self._accordion.add_section('Exposure', 'Auto')
         layout = section.content_layout
 
-        auto = self._segmented('auto_exposure', ['Auto', 'Manual'], [True, False])
-        auto_row = _inline_row('Exposure mode', auto, INFO_AUTO_EXPOSURE)
-        self._rows['auto_exposure'] = auto_row
-        layout.addWidget(auto_row)
-
-        exposure_time, _ = self._slider('exposure_time', 'Exposure time', 0, EXPOSURE_SLIDER_STEPS,
-                                        exposure_position(DEFAULT_EXPOSURE_US),
-                                        lambda v: format_exposure(exposure_us(v)), info=INFO_EXPOSURE_TIME,
-                                        page_step=EXPOSURE_SLIDER_STEPS // 20, to_value=exposure_us)
-        gain, _ = self._slider('gain', 'Gain', 100, 1600, 200, lambda v: '%.2f×' % (v / 100), scale=100,
-                               info=INFO_GAIN)
-        self._rows['exposure_time'] = exposure_time
-        self._rows['gain'] = gain
-        layout.addWidget(exposure_time)
-        layout.addWidget(gain)
-
-        anti_flicker = self._segmented('anti_flicker', ['Off', '50 Hz', '60 Hz'], ['off', '50hz', '60hz'])
-        anti_flicker_row = _inline_row('Anti-flicker', anti_flicker, INFO_ANTI_FLICKER)
-        self._rows['anti_flicker'] = anti_flicker_row
-        layout.addWidget(anti_flicker_row)
-
-        force_min = self._segmented('anti_flicker_force_min', ['Any', 'Flicker period'], [False, True])
-        force_min_row = _inline_row('Shortest exposure', force_min, INFO_FORCE_MIN_EXPOSURE)
-        self._rows['anti_flicker_force_min'] = force_min_row
-        layout.addWidget(force_min_row)
-
+        layout.addWidget(_subheading('Frame rate', 'Used in both exposure modes'))
         frame_rate = self._segmented('max_frame_rate', ['No limit', '30', '15', '10', '5'], FRAME_RATE_LIMITS)
         # The frame rate the camera runs at now, which is not the limit: it is lower when the exposure is long
         self._frame_rate_label = QLabel()
@@ -698,12 +910,49 @@ class CameraSettingsPanel(QWidget):
         self._rows['max_frame_rate'] = frame_rate_row
         layout.addWidget(frame_rate_row)
 
+        layout.addSpacing(10)                   # sets the mode apart from the frame rate above it
+        auto = self._segmented('auto_exposure', ['Auto', 'Manual'], [True, False])
+        auto_row = _inline_row('Exposure mode', auto, INFO_AUTO_EXPOSURE)
+        self._rows['auto_exposure'] = auto_row
+        layout.addWidget(auto_row)
+
+        layout.addWidget(_subheading('Manual exposure', 'Used when the exposure mode is Manual'))
+        exposure_time, _ = self._slider('exposure_time', 'Exposure time', 0, EXPOSURE_SLIDER_STEPS,
+                                        exposure_position(DEFAULT_EXPOSURE_US),
+                                        lambda v: format_exposure(exposure_us(v)), info=INFO_EXPOSURE_TIME,
+                                        page_step=EXPOSURE_SLIDER_STEPS // 20, to_value=exposure_us)
+        gain, _ = self._slider('gain', 'Analog gain', GAIN_ANALOG_MIN, GAIN_ANALOG_MAX, 24,
+                               lambda v: '%.2f×' % (v / GAIN_ANALOG_UNIT), scale=GAIN_ANALOG_UNIT, info=INFO_GAIN,
+                               page_step=GAIN_ANALOG_UNIT)
+        digital = self._segmented('gain_digital', ['1×', '2×', '4×'], list(GAIN_DIGITAL_VALUES))
+        digital_gain = _inline_row('Digital gain', digital, INFO_GAIN_DIGITAL)
+        self._rows['exposure_time'] = exposure_time
+        self._rows['gain'] = gain
+        self._rows['gain_digital'] = digital_gain
+        layout.addWidget(exposure_time)
+        layout.addWidget(gain)
+        layout.addWidget(digital_gain)
+
+        layout.addWidget(_subheading('Auto exposure', 'Used when the exposure mode is Auto'))
+        anti_flicker = self._segmented('anti_flicker', ['Off', '50 Hz', '60 Hz'], ['off', '50hz', '60hz'])
+        anti_flicker_row = _inline_row('Anti-flicker', anti_flicker, INFO_ANTI_FLICKER)
+        self._rows['anti_flicker'] = anti_flicker_row
+        layout.addWidget(anti_flicker_row)
+
+        force_min = self._segmented('anti_flicker_force_min', ['Any', 'Flicker period'], [False, True])
+        force_min_row = _inline_row('Shortest exposure', force_min, INFO_FORCE_MIN_EXPOSURE)
+        self._rows['anti_flicker_force_min'] = force_min_row
+        layout.addWidget(force_min_row)
+
+        self._add_auto_exposure(layout)
+
         def update():
             is_auto = auto.current_index() == 0
             _set_row_enabled(exposure_time, not is_auto)
             _set_row_enabled(gain, not is_auto)
-            for widget in (exposure_time, gain):
-                _set_row_tooltip(widget, 'Exposure time and gain are set automatically' if is_auto else '')
+            _set_row_enabled(digital_gain, not is_auto)
+            for widget in (exposure_time, gain, digital_gain):
+                _set_row_tooltip(widget, 'Exposure time and gains are set automatically' if is_auto else '')
             # Anti-flicker only limits the exposure times that auto exposure picks
             _set_row_enabled(anti_flicker_row, is_auto)
             _set_row_tooltip(anti_flicker_row, 'Only used with auto exposure' if not is_auto else '')
@@ -723,6 +972,90 @@ class CameraSettingsPanel(QWidget):
         anti_flicker.currentIndexChanged.connect(lambda _: update())
         self._refreshers.append(update)
         update()
+
+    def _add_auto_exposure(self, layout):
+        """The rows that tune how auto exposure steers, added to the layout of the Exposure section"""
+
+        # What auto exposure measures now, next to what it steers to. It is measured also with manual exposure.
+        self._brightness_label = QLabel()
+        head = QHBoxLayout()
+        head.addLayout(_label('Measured brightness', INFO_AE_TARGET))
+        head.addStretch()
+        head.addWidget(self._brightness_label)
+        brightness_row = _wrap(head)
+        self._rows['ae_brightness'] = brightness_row
+        layout.addWidget(brightness_row)
+
+        specs = (
+            ('ae_target', 'Target brightness', 0, AE_TARGET_MAX, lambda v: '%d' % v, INFO_AE_TARGET, 16),
+            ('ae_speed', 'Speed', 0, AE_SPEED_MAX, lambda v: '%d' % v, INFO_AE_SPEED, 1),
+            ('ae_detect_range', 'Start adjusting at', 0, AE_RANGE_MAX, lambda v: '\u00b1%d' % v, INFO_AE_DETECT, 4),
+            ('ae_converge_range', 'Stop adjusting within', 0, AE_RANGE_MAX, lambda v: '\u00b1%d' % v,
+             INFO_AE_CONVERGE, 4),
+            ('ae_max_periods', 'Longest exposure', AE_PERIODS_MIN, AE_PERIODS_MAX,
+             lambda v: '%d flicker period%s' % (v, '' if v == 1 else 's'), INFO_AE_PERIODS, 1),
+        )
+        tuning = [brightness_row]
+        for name, text, low, high, to_text, info, page in specs:
+            row, _ = self._slider(name, text, low, high, AE_DEFAULTS[name], to_text, info=info, page_step=page)
+            self._rows[name] = row
+            tuning.append(row)
+            layout.addWidget(row)
+
+        self._zone_grid = ZoneGrid()
+        self._zone_grid.changed.connect(lambda weights: self._emit('ae_zones', weights))
+        zones = QVBoxLayout()
+        zones.addLayout(_label('Metering zones', INFO_AE_ZONES))
+        zones.addWidget(self._zone_grid)
+        zones_row = _wrap(zones)
+        self._rows['ae_zones'] = zones_row
+        tuning.append(zones_row)
+        layout.addWidget(zones_row)
+
+        reset = QPushButton('Reset tuning')
+        reset.setToolTip('Go back to what the camera deck starts with: target %d, speed %d, zones all at 1 and so on'
+                         % (AE_DEFAULTS['ae_target'], AE_DEFAULTS['ae_speed']))
+        reset.setCursor(Qt.CursorShape.PointingHandCursor)
+        reset_row = QHBoxLayout()
+        reset_row.addStretch()
+        reset_row.addWidget(reset)
+        layout.addLayout(reset_row)
+
+        def values():
+            current = {name: self._controls[name].value() for name, *_ in specs}
+            current['ae_zones'] = self._zone_grid.weights()
+            return current
+
+        def update(*_):
+            is_auto = self._controls['auto_exposure'].current_index() == 0
+            for widget in tuning[1:]:
+                _set_row_enabled(widget, is_auto)
+                _set_row_tooltip(widget, '' if is_auto else 'Only used with auto exposure')
+            self._update_brightness_text()
+            reset.setEnabled(values() != AE_DEFAULTS)
+
+        def reset_all():
+            for name, *_ in specs:
+                self._controls[name].setValue(AE_DEFAULTS[name])      # tells the deck if it changes
+            if self._zone_grid.weights() != AE_DEFAULTS['ae_zones']:
+                self._zone_grid.set_weights(AE_DEFAULTS['ae_zones'])
+                self._emit('ae_zones', AE_DEFAULTS['ae_zones'])
+            update()
+
+        for name, *_ in specs:
+            self._controls[name].valueChanged.connect(update)
+        self._zone_grid.changed.connect(update)
+        self._controls['auto_exposure'].currentIndexChanged.connect(update)
+        reset.clicked.connect(reset_all)
+        self._refreshers.append(update)
+        update()
+
+    def _update_brightness_text(self):
+        target = self._controls['ae_target'].value()
+        if self._brightness is None:
+            self._brightness_label.setText('target %d' % target)
+        else:
+            self._brightness_label.setText('%d (target %d)' % (self._brightness, target))
 
     def _add_colour(self):
         section = self._accordion.add_section('Color', 'Auto WB')
@@ -770,6 +1103,62 @@ class CameraSettingsPanel(QWidget):
         self._refreshers.extend((update, update_color_mode))
         update_color_mode()
         update()
+
+    def _saved_settings_bar(self):
+        """The buttons of the saved settings in a row above the sections, with a line about what is stored"""
+        buttons = QHBoxLayout()
+        buttons.setSpacing(6)
+        for text, tip, signal in (('Store', STORE_SAVE_TIP, self.saveRequested),
+                                  ('Import', STORE_IMPORT_TIP, self.importRequested),
+                                  ('Export', STORE_EXPORT_TIP, self.exportRequested),
+                                  ('Reset', STORE_RESET_TIP, self.resetRequested)):
+            button = QPushButton(text)
+            button.setToolTip(tip)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.clicked.connect(signal)
+            buttons.addWidget(button)
+            self._store_buttons.append(button)
+
+        self._store_label = QLabel('Looking at what is stored...')
+        self._store_label.setWordWrap(True)
+        column = QVBoxLayout()
+        column.setSpacing(4)
+        column.addLayout(buttons)
+        column.addWidget(self._store_label)
+        bar = _wrap(column)
+        bar.layout().setContentsMargins(0, 0, 0, 6)
+        self._rows['saved_settings'] = bar
+        self._refreshers.append(self._update_store_buttons)
+        return bar
+
+    def set_store_status(self, status, problem=''):
+        """Show what the Crazyflie has stored for the deck (a StoreStatus), or why that is not known"""
+        if status is None and not problem:
+            text, tip = 'Connect a Crazyflie with a camera deck to save settings', ''
+        elif status is None:
+            text, tip = 'Cannot store settings in this Crazyflie', problem
+        else:
+            others = len(status.foreign)
+            if status.ours:
+                plural = '' if len(status.ours) == 1 else 's'
+                text = 'Stored: %d script%s, %d bytes' % (len(status.ours), plural, status.size)
+            else:
+                text = 'Nothing stored, the deck starts with its defaults'
+            tip = '%d bytes free in the Crazyflie' % status.free
+            if others:
+                text += ' \u00b7 %d other script%s' % (others, '' if others == 1 else 's')
+                tip += '. Other scripts stored for the deck: %s' % ', '.join(i.name for i in status.foreign)
+        self._store_label.setText(text)
+        self._store_label.setToolTip(tip)
+
+    def set_store_busy(self, busy):
+        """Disable the buttons of the saved settings while one of them is working"""
+        self._store_busy = busy
+        self._update_store_buttons()
+
+    def _update_store_buttons(self):
+        for button in self._store_buttons:
+            button.setEnabled(not self._store_busy and not self._locked)
 
     def _add_image_quality(self):
         section = self._accordion.add_section('Image Quality', '')

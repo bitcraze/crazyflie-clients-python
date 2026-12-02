@@ -77,13 +77,11 @@ def timing_path(path):
 
 
 class CameraRecorder:
-    """With rotated set the file says that the picture is to be shown turned half a turn, the frames are not changed.
-    on_finished(result) is called from the thread of the recorder when the recording ends by itself: the size of the
+    """on_finished(result) is called from the thread of the recorder when the recording ends by itself: the size of the
     video changed, the file got too large or it could not be written. It is not called after stop()."""
 
-    def __init__(self, path, rotated=False, on_finished=None):
+    def __init__(self, path, on_finished=None):
         self.path = path
-        self._rotated = rotated
         self._on_finished = on_finished
         self._queue = queue.Queue(maxsize=QUEUE_SIZE)
         self._thread = threading.Thread(target=self._run, name='camera-recorder', daemon=True)
@@ -124,7 +122,7 @@ class CameraRecorder:
                     break
                 jpeg, size, moment, number = item
                 if writer is None:
-                    writer = MjpegMovWriter(self.path, size[0], size[1], self._rotated)
+                    writer = MjpegMovWriter(self.path, size[0], size[1])
                     first = moment
                 elif size != (writer.width, writer.height):
                     reason = 'The video size changed.'

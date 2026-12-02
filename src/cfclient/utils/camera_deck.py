@@ -27,60 +27,34 @@
 
 
 """
-The settings of the camera deck, read and written through the API service of the Crazyflie.
+The settings of the camera deck, as the UI has them, on top of cf.camera of cflib.
 
-This is the part that knows what the camera deck's settings are called, what type they have and how the
-values of the UI are turned into what the deck wants. It has no Qt in it, so it can be used from scripts and
-later moved into cflib. The Qt side of it is in the client, and the rules of the deck are also checked here
-before anything is sent, so the user gets a clear message.
+cflib (cflib.crazyflie.camera) does the exchange with the deck: the paths, the types on the wire and the framing and
+zones as bytes. This is the part between it and the UI: it turns the values of the UI into what the deck wants (a gain
+as a multiplier, anti-flicker as one setting, "no limit" for the frame rate), checks the rules of the deck before
+anything is sent so the user gets a clear message, and turns what cflib raises into a CameraDeckError. It has no Qt
+in it. The Wifi of the deck is in camera_wifi.py.
+
+A setting that this cflib does not have yet, such as mirror and flip before cflib got them, is reported as not
+available, and the panel greys it out.
 
 The rules are the ones of the camera deck firmware (src/camera/camera_api.c, camera.c, camera_sensor.c).
-Tested on a real camera deck (Nov 2026): reading and writing the settings, including anti-flicker and the frame rate.
-What is not confirmed is marked with TODO(hardware test) below. The Wifi of the deck is in camera_wifi.py.
 """
 
 import logging
-import struct
 from collections import namedtuple
-from enum import IntEnum
+
+from cflib.crazyflie.apiservice import (ApiserviceBusyError, ApiserviceDisconnectedError, ApiserviceError,
+                                        ApiserviceErrorCode, ApiserviceTimeoutError, EndpointError,
+                                        EndpointNotReadyError, UnexpectedResponseError, UnknownEndpointError)
+from cflib.crazyflie.apiservice_codec import MalformedValueError
+from cflib.crazyflie.camera import ENDPOINT_PATH, CameraFraming, Factor, Rect
 
 __author__ = 'Bitcraze AB'
-__all__ = ['API_SERVICE_AVAILABLE', 'ENDPOINT_PATH', 'CameraDeck', 'CameraDeckError', 'Framing', 'check_framing',
-           'valid_scales', 'SETTINGS', 'FRAME_RATE_MIN', 'FRAME_RATE_NO_LIMIT']
+__all__ = ['ENDPOINT_PATH', 'CameraDeck', 'CameraDeckError', 'CameraFraming', 'DEFAULT_FRAMING', 'check_framing',
+           'crop_steps', 'output_size', 'valid_scales', 'SETTINGS', 'FRAME_RATE_MIN', 'FRAME_RATE_NO_LIMIT']
 
 logger = logging.getLogger(__name__)
-
-try:
-    from cflib.crazyflie.apiservice import (ApiserviceBusyError, ApiserviceDisconnectedError, ApiserviceError,
-                                            ApiserviceErrorCode, ApiserviceTimeoutError, EndpointError,
-                                            EndpointNotReadyError, UnknownEndpointError, ValueType)
-    API_SERVICE_AVAILABLE = True
-except ImportError:
-    # A cflib without the API service: the camera deck settings are not available, nothing else is affected
-    API_SERVICE_AVAILABLE = False
-
-    class ApiserviceError(Exception):
-        pass
-
-    class EndpointError(ApiserviceError):
-        code = None
-        detail = None
-
-    ApiserviceBusyError = ApiserviceDisconnectedError = ApiserviceTimeoutError = UnknownEndpointError = \
-        EndpointNotReadyError = ApiserviceError
-    ApiserviceErrorCode = None
-
-    class ValueType(IntEnum):
-        BOOL = 0x01
-        U8 = 0x10
-        U16 = 0x12
-        U32 = 0x14
-        BYTES = 0x21
-
-# The camera deck is an endpoint of the API service of the Crazyflie
-ENDPOINT_PATH = 'deck:bcCam'
-ANTI_FLICKER_PATH = 'camera.anti_flicker'
-MAINS_FREQUENCY_PATH = 'camera.mains_frequency'
 
 # The view of the sensor that the picture is cut from, (0, 0) is the top left corner
 VIEW_WIDTH = 1280
@@ -111,37 +85,42 @@ FRAME_RATE_NO_LIMIT_FROM = 1000
 MAINS_FREQUENCIES = (50, 60)
 
 # White balance gains are 0x100 for 1.0 times, up to 0x3FF
-# TODO(hardware test): the scale of the gain is assumed, not confirmed
 GAIN_UNIT = 256
 GAIN_MAX_RAW = 0x3FF
 GAIN_MAX = GAIN_MAX_RAW / GAIN_UNIT
 
-FRAMING_BYTES = 14
+# The gain of the sensor before the picture is made, in sixteenths (16 is 1x), as camera.gain_analog has it, and the
+# digital gain after it, which is 1, 2 or 4. Both are refused while auto exposure is on.
+GAIN_ANALOG_UNIT = 16
+GAIN_ANALOG_MIN = 17
+GAIN_ANALOG_MAX = 256
+GAIN_DIGITAL_VALUES = (1, 2, 4)
+
+# What auto exposure steers to and how, see the camera.auto_exposure_* paths of the firmware. The brightness is on a
+# scale of 0 to 255. The two ranges are distances from the target, up to 127. The speed is the sensor's own scale
+# where 15 is the fastest. The longest exposure is in flicker periods, and the metering zones are a grid of 4 x 4
+# with a weight of 0 to 3 each, row by row from the top left.
+AE_TARGET_MAX = 255
+AE_RANGE_MAX = 127
+AE_SPEED_MAX = 15
+AE_PERIODS_MIN = 1
+AE_PERIODS_MAX = 32
+AE_ZONE_COUNT = 16
+AE_ZONE_COLUMNS = 4
+AE_ZONE_WEIGHT_MAX = 3
+# What a camera deck starts with, for going back to it
+AE_DEFAULTS = {'ae_target': 64, 'ae_detect_range': 8, 'ae_converge_range': 4, 'ae_speed': 8, 'ae_max_periods': 16,
+               'ae_zones': (1,) * AE_ZONE_COUNT}
+
+# The whole view, nothing skipped, binned or scaled
+DEFAULT_FRAMING = CameraFraming(Rect(0, 0, VIEW_WIDTH, VIEW_HEIGHT))
 
 
-class Framing(namedtuple('Framing', 'crop skip binning scale')):
-    """Crop (x, y, width, height), and skip, binning and scale as (x, y) factors. They are set together."""
-
-    @classmethod
-    def default(cls):
-        return cls((0, 0, VIEW_WIDTH, VIEW_HEIGHT), (1, 1), (1, 1), (1, 1))
-
-    def pack(self):
-        """The 14 bytes of camera.framing"""
-        return struct.pack('<4H6B', *self.crop, *self.skip, *self.binning, *self.scale)
-
-    @classmethod
-    def unpack(cls, data):
-        if len(data) != FRAMING_BYTES:
-            raise ValueError('framing takes %d bytes, got %d' % (FRAMING_BYTES, len(data)))
-        values = struct.unpack('<4H6B', bytes(data))
-        return cls(values[0:4], values[4:6], values[6:8], values[8:10])
-
-    def output_size(self):
-        """The size of the picture that comes out"""
-        x, y, width, height = self.crop
-        return (width // (self.skip[0] * self.binning[0] * self.scale[0]),
-                height // (self.skip[1] * self.binning[1] * self.scale[1]))
+def output_size(framing):
+    """The size of the picture that comes out, (width, height)"""
+    x, y, width, height = framing.crop
+    return (width // (framing.skip[0] * framing.binning[0] * framing.scale[0]),
+            height // (framing.skip[1] * framing.binning[1] * framing.scale[1]))
 
 
 def check_framing(framing):
@@ -170,10 +149,18 @@ def check_framing(framing):
     return None
 
 
-def valid_scales(width, height, skip=(1, 1), binning=(1, 1)):
-    """The factors the picture can be scaled down by, the same on both axes, for a crop window of this size"""
+def crop_steps(skip=(1, 1), binning=(1, 1)):
+    """The steps of the width and the height of the crop window: the 16 x 8 blocks of the encoder, times what the
+    sensor skips and bins. The scale is not in it, as the sizes that the scale allows are picked from these."""
+    return CROP_WIDTH_STEP * skip[0] * binning[0], CROP_HEIGHT_STEP * skip[1] * binning[1]
+
+
+def valid_scales(width, height, skip=(1, 1), binning=(1, 1), x=0):
+    """The factors the picture can be scaled down by, the same on both axes, for a crop window of this size that
+    starts x from the left"""
     return [scale for scale in range(1, MAX_SCALE + 1)
-            if check_framing(Framing((0, 0, width, height), skip, binning, (scale, scale))) is None
+            if check_framing(CameraFraming(Rect(x, 0, width, height), Factor(*skip), Factor(*binning),
+                                           Factor(scale, scale))) is None
             and width // (skip[0] * binning[0] * scale) >= MIN_OUTPUT_SIZE[0]
             and height // (skip[1] * binning[1] * scale) >= MIN_OUTPUT_SIZE[1]]
 
@@ -190,9 +177,6 @@ class CameraDeckError(Exception):
         super().__init__(message)
         self.kind = kind
         self.message = message
-
-
-Setting = namedtuple('Setting', 'name path type to_wire from_wire')
 
 
 def _identity(value):
@@ -215,38 +199,87 @@ def _gain_to_wire(multiplier):
     return min(max(round(multiplier * GAIN_UNIT), 0), GAIN_MAX_RAW)
 
 
-# What the UI calls the settings that the deck has so far, see camera_api.c. The values are the ones of the UI:
-# 'color' or 'grayscale', times for the gains, microseconds for the exposure, a Framing.
-# Anti-flicker is made of two settings of the deck, camera.anti_flicker and camera.mains_frequency, and the UI has them
-# as one with the values 'off', '50hz' and '60hz', see CameraDeck.
+def _analog_gain_to_wire(multiplier):
+    return min(max(round(multiplier * GAIN_ANALOG_UNIT), GAIN_ANALOG_MIN), GAIN_ANALOG_MAX)
+
+
+def _zones_to_lib(weights):
+    """The 16 weights of the UI, row by row from the top left, as the 4 rows of 4 that cflib takes"""
+    weights = tuple(int(weight) for weight in weights)
+    if len(weights) != AE_ZONE_COUNT or not all(0 <= weight <= AE_ZONE_WEIGHT_MAX for weight in weights):
+        raise CameraDeckError('rejected', 'the metering zones are %d weights of 0 to %d' % (
+            AE_ZONE_COUNT, AE_ZONE_WEIGHT_MAX))
+    if not any(weights):
+        raise CameraDeckError('rejected', 'at least one metering zone has to count')
+    return tuple(weights[row * AE_ZONE_COLUMNS:(row + 1) * AE_ZONE_COLUMNS]
+                 for row in range(AE_ZONE_COUNT // AE_ZONE_COLUMNS))
+
+
+def _zones_from_lib(rows):
+    return tuple(weight for row in rows for weight in row)
+
+
+def _framing_to_lib(framing):
+    """The framing with the types of cflib, as the UI can give it as plain tuples"""
+    crop, skip, binning, scale = framing
+    return CameraFraming(Rect(*crop), Factor(*skip), Factor(*binning), Factor(*scale))
+
+
+# What the UI calls the settings of the camera deck, and which setting of cf.camera it is (the attribute), with how the
+# value of the UI is turned into the one of cflib and back. The values of the UI are 'color' or 'grayscale', times for
+# the gains, microseconds for the exposure, and a CameraFraming. to_lib is None for a setting that is only read.
+# Anti-flicker is made of two settings of cflib, anti_flicker and mains_frequency, and the UI has them as one with the
+# values 'off', '50hz' and '60hz', see CameraDeck.
 # The frame rate is only read. The ceiling on it is None for no ceiling.
+Setting = namedtuple('Setting', 'name attribute to_lib from_lib')
+
 SETTINGS = {s.name: s for s in (
-    Setting('color_mode', 'camera.color', ValueType.BOOL,
-            lambda value: value == 'color', lambda raw: 'color' if raw else 'grayscale'),
-    Setting('framing', 'camera.framing', ValueType.BYTES, lambda value: value.pack(), Framing.unpack),
-    Setting('auto_exposure', 'camera.auto_exposure', ValueType.BOOL, bool, bool),
-    Setting('exposure_time', 'camera.exposure', ValueType.U32, int, int),
-    Setting('anti_flicker_force_min', 'camera.anti_flicker_force_min', ValueType.BOOL, bool, bool),
-    Setting('max_frame_rate', 'camera.max_frame_rate', ValueType.U16, _fps_to_wire, _fps_from_wire),
-    Setting('frame_rate', 'camera.frame_rate', ValueType.U16, None, int),
-    Setting('auto_white_balance', 'camera.auto_white_balance', ValueType.BOOL, bool, bool),
-    Setting('wb_gain_red', 'camera.red_gain', ValueType.U16, _gain_to_wire, lambda raw: raw / GAIN_UNIT),
-    Setting('wb_gain_blue', 'camera.blue_gain', ValueType.U16, _gain_to_wire, lambda raw: raw / GAIN_UNIT),
+    Setting('color_mode', 'color', lambda value: value == 'color', lambda raw: 'color' if raw else 'grayscale'),
+    Setting('framing', 'framing', _framing_to_lib, _identity),
+    Setting('mirror', 'mirror', bool, bool),
+    Setting('flip', 'flip', bool, bool),
+    Setting('auto_exposure', 'auto_exposure', bool, bool),
+    Setting('exposure_time', 'exposure', int, int),
+    Setting('gain', 'gain_analog', _analog_gain_to_wire, lambda raw: raw / GAIN_ANALOG_UNIT),
+    Setting('gain_digital', 'gain_digital', int, int),
+    Setting('ae_target', 'auto_exposure_target', int, int),
+    Setting('ae_detect_range', 'auto_exposure_detect_range', int, int),
+    Setting('ae_converge_range', 'auto_exposure_converge_range', int, int),
+    Setting('ae_speed', 'auto_exposure_speed', int, int),
+    Setting('ae_max_periods', 'auto_exposure_max_periods', int, int),
+    Setting('ae_zones', 'auto_exposure_zone_weights', _zones_to_lib, _zones_from_lib),
+    Setting('ae_brightness', 'auto_exposure_brightness', None, int),
+    Setting('anti_flicker_force_min', 'anti_flicker_force_min', bool, bool),
+    Setting('max_frame_rate', 'max_frame_rate', _fps_to_wire, _fps_from_wire),
+    Setting('frame_rate', 'frame_rate', None, int),
+    Setting('auto_white_balance', 'auto_white_balance', bool, bool),
+    Setting('wb_gain_red', 'red_gain', _gain_to_wire, lambda raw: raw / GAIN_UNIT),
+    Setting('wb_gain_blue', 'blue_gain', _gain_to_wire, lambda raw: raw / GAIN_UNIT),
 )}
+
+# What cflib raises for a problem with a value or an answer, and not for the link or the deck
+LIB_ERRORS = (ApiserviceError, MalformedValueError, ValueError, TypeError)
 
 
 def _translate(error):
-    """Turn what the API service raises into a CameraDeckError with a message for the user"""
+    """Turn what cflib raises into a CameraDeckError with a message for the user"""
     if isinstance(error, CameraDeckError):
         return error
     if isinstance(error, EndpointError):
         detail = error.detail or str(error)
         code = error.code
-        if ApiserviceErrorCode is not None and code == ApiserviceErrorCode.UNKNOWN_PATH:
+        if code == ApiserviceErrorCode.UNKNOWN_PATH:
             return CameraDeckError('unavailable', 'Not available in this firmware yet')
-        if ApiserviceErrorCode is not None and code == ApiserviceErrorCode.BUSY:
+        if code in (ApiserviceErrorCode.BUSY, ApiserviceErrorCode.COMMAND_REJECTED):
+            # Not now, for example auto exposure has to be off first
             return CameraDeckError('busy', detail)
         return CameraDeckError('rejected', detail)
+    if isinstance(error, UnexpectedResponseError):
+        # The setting is of another type on the deck, as in an older firmware: it would be set wrong
+        return CameraDeckError('unavailable', 'The camera deck has this in another way than this client, update '
+                                              'the camera deck or the client')
+    if isinstance(error, UnknownEndpointError):
+        return CameraDeckError('unavailable', 'No camera deck found on this Crazyflie')
     if isinstance(error, ApiserviceTimeoutError):
         return CameraDeckError('timeout', 'No answer from the camera deck, the change may or may not have been made')
     if isinstance(error, EndpointNotReadyError):
@@ -260,60 +293,80 @@ def _translate(error):
 
 
 class CameraDeck:
-    """The settings of a camera deck, given the API service endpoint of it (cf.apiservice.endpoint(...)).
+    """The settings of a camera deck, as the UI has them, given the Camera of cflib (cf.camera).
 
     The calls block, up to the timeout of the API service, and cannot be made from the callbacks of cflib, so a
     UI has to call them from a thread of its own.
     """
 
-    def __init__(self, endpoint):
-        self._endpoint = endpoint
-        self._exposure_ok = None
+    def __init__(self, camera):
+        self._camera = camera
 
     @classmethod
     def from_crazyflie(cls, cf):
         """The camera deck of a connected Crazyflie, None if it has none or the firmware has no API service"""
-        try:
-            return cls(cf.apiservice.endpoint(ENDPOINT_PATH))
-        except (AttributeError, UnknownEndpointError):
+        camera = getattr(cf, 'camera', None)
+        if camera is None:
             return None
+        try:
+            return cls(camera) if camera.is_present() else None
         except ApiserviceError as e:
             logger.warning('Could not look for the camera deck: %s', e)
             return None
 
-    def _setting(self, name):
-        try:
-            return SETTINGS[name]
-        except KeyError:
-            raise CameraDeckError('unavailable', 'Not available in this firmware yet')
+    @property
+    def camera(self):
+        return self._camera
 
-    def _check_exposure_type(self):
-        """The firmware takes the exposure in microseconds, a 32 bit value. The first firmware took sensor rows, as
-        a 16 bit value, and it would be set wrong."""
-        if self._exposure_ok is None:
-            self._exposure_ok = self._endpoint.get_typed(SETTINGS['exposure_time'].path).type == ValueType.U32
-        if not self._exposure_ok:
-            raise CameraDeckError('unavailable',
-                                  'The exposure of this firmware is in another unit, update the camera deck')
+    @property
+    def storage(self):
+        """The API storage of the Crazyflie, where the settings can be kept for the next time the deck comes up"""
+        # TODO: cflib has no public way to the storage from a Camera yet
+        return self._camera._storage()
+
+    def record(self, script, name, value):
+        """Add a setting, with a value of the UI, to a script that is being recorded for the store of the Crazyflie.
+        Nothing is sent to the deck. Raises CameraDeckError."""
+        try:
+            if name == 'anti_flicker':
+                if value not in ('off', '50hz', '60hz'):
+                    raise CameraDeckError('rejected', 'anti-flicker is off, 50hz or 60hz')
+                if value != 'off':
+                    self._camera.mains_frequency.record(script, int(value[:2]))
+                self._camera.anti_flicker.record(script, value != 'off')
+                return
+            setting, lib = self._lib_setting(name)
+            if setting.to_lib is None:
+                raise CameraDeckError('rejected', 'This is only read from the camera deck')
+            lib.record(script, setting.to_lib(value))
+        except LIB_ERRORS as e:
+            raise _translate(e)
+
+    def _lib_setting(self, name):
+        """The Setting of the UI and the setting of cflib it is. A setting that this cflib does not have yet is not
+        available."""
+        setting = SETTINGS.get(name)
+        lib = getattr(self._camera, setting.attribute, None) if setting else None
+        if lib is None:
+            raise CameraDeckError('unavailable', 'Not available in this firmware yet')
+        return setting, lib
 
     def get(self, name):
         """The value of a setting, as the UI has it"""
         if name == 'anti_flicker':
             return self._get_anti_flicker()
-        setting = self._setting(name)
+        setting, lib = self._lib_setting(name)
         try:
-            if name == 'exposure_time':
-                self._check_exposure_type()
-            return setting.from_wire(self._endpoint.get(setting.path))
-        except (ApiserviceError, ValueError) as e:
+            return setting.from_lib(lib.get())
+        except LIB_ERRORS as e:
             raise _translate(e)
 
     def set(self, name, value):
         """Change a setting, the value is the one of the UI. Raises CameraDeckError."""
         if name == 'anti_flicker':
             return self._set_anti_flicker(value)
-        setting = self._setting(name)
-        if setting.to_wire is None:
+        setting, lib = self._lib_setting(name)
+        if setting.to_lib is None:
             raise CameraDeckError('rejected', 'This is only read from the camera deck')
         if name == 'exposure_time' and not EXPOSURE_MIN_US <= value <= EXPOSURE_MAX_US:
             raise CameraDeckError('rejected', 'exposure must be %d us to %d ms' % (
@@ -322,19 +375,19 @@ class CameraDeck:
             reason = check_framing(value)
             if reason:
                 raise CameraDeckError('rejected', reason)
+        if name == 'gain_digital' and value not in GAIN_DIGITAL_VALUES:
+            raise CameraDeckError('rejected', 'the digital gain is 1, 2 or 4')
         try:
-            if name == 'exposure_time':
-                self._check_exposure_type()
-            self._endpoint.set(setting.path, setting.to_wire(value), setting.type)
-        except (ApiserviceError, ValueError) as e:
+            lib.set(setting.to_lib(value))
+        except LIB_ERRORS as e:
             raise _translate(e)
 
     def _get_anti_flicker(self):
         try:
-            if not self._endpoint.get(ANTI_FLICKER_PATH):
+            if not self._camera.anti_flicker.get():
                 return 'off'
-            return '%dhz' % self._endpoint.get(MAINS_FREQUENCY_PATH)
-        except (ApiserviceError, ValueError) as e:
+            return '%dhz' % self._camera.mains_frequency.get()
+        except LIB_ERRORS as e:
             raise _translate(e)
 
     def _set_anti_flicker(self, value):
@@ -342,9 +395,9 @@ class CameraDeck:
             raise CameraDeckError('rejected', 'anti-flicker is off, 50hz or 60hz')
         try:
             if value != 'off':
-                self._endpoint.set(MAINS_FREQUENCY_PATH, int(value[:2]), ValueType.U8)
-            self._endpoint.set(ANTI_FLICKER_PATH, value != 'off', ValueType.BOOL)
-        except (ApiserviceError, ValueError) as e:
+                self._camera.mains_frequency.set(int(value[:2]))
+            self._camera.anti_flicker.set(value != 'off')
+        except LIB_ERRORS as e:
             raise _translate(e)
 
     def apply(self, name, value):
@@ -357,14 +410,19 @@ class CameraDeck:
             logger.warning('Could not read back %s: %s', name, e)
             return value
 
-    def set_framing(self, crop=None, scale=None):
-        """Change the crop window (x, y, width, height) and/or the scale factor, and keep the rest of the framing
-        as it is on the deck. Returns the framing the deck has afterwards."""
+    def set_framing(self, crop=None, scale=None, skip=None, binning=None):
+        """Change the crop window (x, y, width, height), the scale factor and/or the skip and binning (each an
+        (x, y) pair), and keep the rest of the framing as it is on the deck. Returns the framing the deck has
+        afterwards."""
         framing = self.get('framing')
+        if skip is not None:
+            framing = framing._replace(skip=Factor(*skip))
+        if binning is not None:
+            framing = framing._replace(binning=Factor(*binning))
         if crop is not None:
-            framing = framing._replace(crop=tuple(crop))
+            framing = framing._replace(crop=Rect(*crop))
         if scale is not None:
-            framing = framing._replace(scale=(scale, scale))
+            framing = framing._replace(scale=Factor(scale, scale))
         return self.apply('framing', framing)
 
     def read_all(self):

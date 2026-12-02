@@ -18,10 +18,9 @@ from cfclient.ui.widgets.video_widget import VideoWidget  # noqa: E402
 app = QApplication.instance() or QApplication([])
 
 
-def widget(rotated=False, image=(320, 180), size=(640, 360)):
+def widget(image=(320, 180), size=(640, 360)):
     video = VideoWidget()
     video.resize(*size)
-    video.set_rotated(rotated)
     picture = QImage(*image, QImage.Format.Format_RGB32)
     picture.fill(0x808080)
     video.set_image(picture)
@@ -60,14 +59,6 @@ class SelectionTest(unittest.TestCase):
         drag(video, (300, 240), (100, 40))
         rect = self.made[0][0]
         self.assertEqual((rect.x(), rect.y(), rect.width(), rect.height()), (50, 20, 100, 100))
-
-    def test_on_a_picture_that_is_shown_turned_the_box_is_on_the_picture_as_the_camera_made_it(self):
-        video = widget(rotated=True)
-        self.connect(video)
-        video.start_selection()
-        drag(video, (2, 2), (162, 92))       # the top left of what is shown is the bottom right of the picture
-        rect = self.made[0][0]
-        self.assertEqual((rect.x(), rect.y(), rect.width(), rect.height()), (239, 134, 80, 45))
 
     def test_a_box_that_goes_out_of_the_widget_is_cut_at_its_edge(self):
         video = widget()
@@ -112,11 +103,10 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual(text, '100 x 50')
 
     def test_painting_while_choosing_does_not_fail(self):
-        for rotated in (False, True):
-            video = widget(rotated=rotated)
-            video.start_selection(lambda rect, size: (rect, 'text'))
-            video._drag_start, video._drag_end = QPoint(5, 5), QPoint(200, 200)
-            self.assertFalse(video.grab().isNull())
+        video = widget()
+        video.start_selection(lambda rect, size: (rect, 'text'))
+        video._drag_start, video._drag_end = QPoint(5, 5), QPoint(200, 200)
+        self.assertFalse(video.grab().isNull())
 
 
 if __name__ == '__main__':

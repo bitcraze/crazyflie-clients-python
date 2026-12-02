@@ -34,13 +34,16 @@ allow them from its own threads, so they are made from a thread of this class. T
 """
 
 import logging
+import os
 import threading
 import time
 from collections import OrderedDict
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
-from cfclient.utils.camera_deck import CameraDeck, CameraDeckError, Framing
+from cfclient.utils.camera_deck import CameraDeck, CameraDeckError, CameraFraming
+from cfclient.utils.camera_settings_file import SettingsFileError, read_file, write_file
+from cfclient.utils.camera_settings_store import apply_values, reset_to_defaults, save_to_store, store_status
 from cfclient.utils.camera_wifi import NO_ADDRESS, CameraWifi, WifiStatus
 
 __author__ = 'Bitcraze AB'
@@ -51,7 +54,8 @@ logger = logging.getLogger(__name__)
 # The deck changes these by itself when a setting is changed, so they are read again afterwards:
 # name of the setting -> (value that does it, settings to read)
 FOLLOW_UPS = {
-    'auto_exposure': (None, ('exposure_time', 'frame_rate')),
+    # Auto exposure picks the exposure time and the gains, and keeps what it picked when it is turned off
+    'auto_exposure': (None, ('exposure_time', 'gain', 'gain_digital', 'frame_rate')),
     'auto_white_balance': (False, ('wb_gain_red', 'wb_gain_blue')),
     # The deck keeps the exposure time, rounded to the rows of the new framing, and the frame rate depends on both
     'framing': (None, ('exposure_time', 'frame_rate')),
@@ -59,8 +63,12 @@ FOLLOW_UPS = {
     'max_frame_rate': (None, ('frame_rate',)),
 }
 # The frame rate also changes by itself, as auto exposure picks longer exposures in the dark, so it is read now and
-# then, in seconds
+# then, in seconds. The brightness that auto exposure measures changes all the time, so it is read with it.
 FRAME_RATE_INTERVAL = 2.0
+# What is read now and then, besides the Wifi
+POLLED = ('frame_rate', 'ae_brightness')
+# The tasks of the saved settings
+STORE_TASKS = ('export', 'import', 'save', 'reset', 'store_status')
 # The Wifi of the deck is read now and then too, as it changes by itself: the network can be lost and rejoined, and the
 # dialog can make the deck join or leave one
 WIFI_INTERVAL = 2.0
@@ -77,6 +85,11 @@ class CameraDeckController(QObject):
     settingFailed = pyqtSignal(str, str, object)
     # What the Wifi of the deck is doing (a WifiStatus), or None when it could not be read
     wifiStatusChanged = pyqtSignal(object)
+    # What is stored in the Crazyflie (a StoreStatus), or None and why not (a message) when it cannot be read
+    storeStatusChanged = pyqtSignal(object, str)
+    # A saved-settings action is done: which one ('export', 'import', 'save' or 'reset'), whether it worked, and what
+    # to tell the user
+    storeActionFinished = pyqtSignal(str, bool, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -104,6 +117,25 @@ class CameraDeckController(QObject):
         with self._lock:
             self._pending.clear()
         self._put_task(('detach', None))
+
+    def export_settings(self, path):
+        """Write the settings the deck has to a file"""
+        self._put_task(('export', path))
+
+    def import_settings(self, path, keep=False):
+        """Read a file and set what is in it on the deck, and with keep store it in the Crazyflie too"""
+        self._put_task(('import', (path, keep)))
+
+    def save_settings(self):
+        """Store the settings the deck has in the Crazyflie, to be set each time the deck comes up"""
+        self._put_task(('save', None))
+
+    def reset_settings(self, remove_foreign=False):
+        """Delete what is stored in the Crazyflie for the deck and set the defaults on it"""
+        self._put_task(('reset', remove_foreign))
+
+    def refresh_store_status(self):
+        self._put_task(('store_status', None))
 
     def request(self, name, value):
         """Change a setting. A new value of a setting that has not been sent yet replaces the old one, so a slider
@@ -171,11 +203,15 @@ class CameraDeckController(QObject):
             self.availabilityChanged.emit(False)
         elif kind == 'set' and self._deck is not None:
             self._set(*argument)
+        elif kind in STORE_TASKS and self._deck is not None:
+            self._store_task(kind, argument)
         elif kind == 'poll':
             self._next_poll = time.monotonic() + min(FRAME_RATE_INTERVAL, WIFI_INTERVAL)
-            current = self._read_or_none('frame_rate') if self._deck is not None else None
-            if current is not None:
-                self.settingApplied.emit('frame_rate', current)
+            if self._deck is not None:
+                for name in POLLED:
+                    current = self._read_or_none(name)
+                    if current is not None:
+                        self.settingApplied.emit(name, current)
             self._read_wifi()
 
     def _read_wifi(self):
@@ -223,15 +259,16 @@ class CameraDeckController(QObject):
         self._next_poll = time.monotonic() + FRAME_RATE_INTERVAL
         self.settingsRead.emit(values, unavailable)
         self.availabilityChanged.emit(True)
+        self._read_store_status()
         self._read_wifi()
 
     def _set(self, name, value):
         deck = self._deck
         try:
-            if name == 'framing' and not isinstance(value, Framing):
-                # The UI tells the crop window and the scale, the rest of the framing stays as it is on the deck
-                crop, scale = value
-                actual = deck.set_framing(crop=crop, scale=scale)
+            if name == 'framing' and not isinstance(value, CameraFraming):
+                # The UI tells the crop window, the scale, the skip and the binning, which are set together
+                crop, scale, skip, binning = value
+                actual = deck.set_framing(crop=crop, scale=scale, skip=skip, binning=binning)
             else:
                 actual = deck.apply(name, value)
         except CameraDeckError as e:
@@ -251,3 +288,71 @@ class CameraDeckController(QObject):
             return self._deck.get(name)
         except CameraDeckError:
             return None
+
+    # ---- the saved settings
+
+    def _store_task(self, kind, argument):
+        try:
+            if kind == 'store_status':
+                self._read_store_status()
+                return
+            message = getattr(self, '_do_' + kind)(argument)
+        except (CameraDeckError, SettingsFileError, OSError) as e:
+            logger.info('Saved settings: %s failed: %s', kind, e)
+            self.storeActionFinished.emit(kind, False, getattr(e, 'message', None) or str(e))
+            return
+        self.storeActionFinished.emit(kind, True, message)
+        if kind != 'export':
+            self._read_store_status()
+
+    def _read_store_status(self):
+        try:
+            self.storeStatusChanged.emit(store_status(self._deck), '')
+        except CameraDeckError as e:
+            self.storeStatusChanged.emit(None, e.message)
+
+    def _show_what_the_deck_has(self):
+        values, unavailable, _ = self._deck.read_all()
+        self.settingsRead.emit(values, unavailable)
+        return values
+
+    def _do_export(self, path):
+        values, _, _ = self._deck.read_all()
+        write_file(path, values)
+        return 'Exported the settings to %s' % os.path.basename(path)
+
+    def _do_import(self, argument):
+        path, keep = argument
+        values, warnings = read_file(path)
+        result = apply_values(self._deck, values)
+        what_the_deck_has = self._show_what_the_deck_has()
+        parts = ['Set %d settings from %s' % (len(result.applied), os.path.basename(path))]
+        parts.extend(warnings)
+        parts.extend(_not_set(result.failed))
+        if keep:
+            status = save_to_store(self._deck, what_the_deck_has)
+            parts.append(_stored_text(status))
+        return '. '.join(parts)
+
+    def _do_save(self, _):
+        values, _, _ = self._deck.read_all()
+        return _stored_text(save_to_store(self._deck, values))
+
+    def _do_reset(self, remove_foreign):
+        result = reset_to_defaults(self._deck, remove_foreign)
+        self._show_what_the_deck_has()
+        # What the firmware does not have yet is not a problem of the reset
+        failed = {name: e for name, e in result.failed.items() if e.kind != 'unavailable'}
+        return '. '.join(['Back to the defaults, and nothing is stored'] + _not_set(failed))
+
+
+def _not_set(failed):
+    if not failed:
+        return []
+    return ['Could not set %s' % ', '.join('%s (%s)' % (name, e.message) for name, e in failed.items())]
+
+
+def _stored_text(status):
+    if not status.ours:
+        return 'Nothing to store, the settings are the defaults'
+    return 'Stored in the Crazyflie: %d scripts, %d bytes' % (len(status.ours), status.size)

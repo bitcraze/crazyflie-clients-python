@@ -309,6 +309,12 @@ QFrame#videoFrame QLabel { color: #d0d0d0; }</string></property>
     </layout>
    </item>
    <item>
+    <spacer name="mainSpacer">
+     <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
+     <property name="sizeHint" stdset="0"><size><width>0</width><height>20</height></size></property>
+    </spacer>
+   </item>
+   <item>
     <widget class="QGroupBox" name="cameraSettingsBox">
      <property name="sizePolicy">
       <sizepolicy hsizetype="Fixed" vsizetype="Expanding"><horstretch>0</horstretch><verstretch>0</verstretch></sizepolicy>
@@ -318,12 +324,6 @@ QFrame#videoFrame QLabel { color: #d0d0d0; }</string></property>
      <property name="title"><string>Camera Settings</string></property>
      <layout class="QVBoxLayout" name="cameraSettingsLayout"/>
     </widget>
-   </item>
-   <item>
-    <spacer name="mainSpacer">
-     <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
-     <property name="sizeHint" stdset="0"><size><width>0</width><height>20</height></size></property>
-    </spacer>
    </item>
   </layout>
  </widget>

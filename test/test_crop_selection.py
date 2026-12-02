@@ -6,8 +6,8 @@ Run with: uv run python -m unittest discover test
 import unittest
 
 from cfclient.utils.camera_deck import CROP_HEIGHT_STEP, CROP_POSITION_STEP, CROP_WIDTH_STEP, VIEW_HEIGHT, VIEW_WIDTH
-from cfclient.utils.crop_selection import (MIN_CROP_HEIGHT, MIN_CROP_WIDTH, crop_to_selection, selection_to_crop,
-                                           snap_crop)
+from cfclient.utils.crop_selection import (MIN_CROP_HEIGHT, MIN_CROP_WIDTH, crop_to_selection, min_crop,
+                                           selection_to_crop, snap_crop)
 
 FULL = (0, 0, VIEW_WIDTH, VIEW_HEIGHT)
 
@@ -47,6 +47,22 @@ class SnapTest(unittest.TestCase):
             for w in range(-10, 1600, 173):
                 for y, h in ((-5, 7), (333, 301), (719, 900)):
                     self.assertTrue(accepted(snap_crop(x, y, w, h)), (x, y, w, h))
+
+
+class StepsTest(unittest.TestCase):
+    def test_the_size_goes_to_the_steps_of_skip_and_binning(self):
+        self.assertEqual(snap_crop(0, 0, 640, 360, steps=(48, 24)), (0, 0, 624, 360))
+        self.assertEqual(snap_crop(0, 0, 1280, 720, steps=(48, 24)), (0, 0, 1248, 720))
+
+    def test_the_least_size_grows_with_the_steps(self):
+        self.assertEqual(min_crop(), (MIN_CROP_WIDTH, MIN_CROP_HEIGHT))
+        self.assertEqual(min_crop((32, 16)), (2 * MIN_CROP_WIDTH, 2 * MIN_CROP_HEIGHT))
+        x, y, width, height = snap_crop(0, 0, 10, 10, steps=(32, 16))
+        self.assertEqual((width, height), min_crop((32, 16)))
+
+    def test_a_box_is_snapped_to_the_steps_too(self):
+        x, y, width, height = selection_to_crop((0, 0, 100, 50), (640, 360), (0, 0, 1280, 720), steps=(32, 16))
+        self.assertEqual((width % 32, height % 16), (0, 0))
 
 
 class SelectionTest(unittest.TestCase):

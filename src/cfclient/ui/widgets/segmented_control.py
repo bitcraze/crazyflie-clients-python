@@ -190,6 +190,12 @@ class SegmentedControl(QFrame):
         if emit:
             self.currentIndexChanged.emit(index)
 
+    def set_segment_enabled(self, index, enabled, tip=''):
+        """Let a segment be picked or not, with a tip that says why not"""
+        button = self._buttons[index]
+        button.setEnabled(enabled)
+        button.setToolTip('' if enabled else tip)
+
     def keyPressEvent(self, event):
         step = {Qt.Key.Key_Left: -1, Qt.Key.Key_Right: 1}.get(event.key())
         if step is None or not self._buttons:
@@ -198,7 +204,7 @@ class SegmentedControl(QFrame):
         index = self.current_index()
         while 0 <= index + step < len(self._buttons):
             index += step
-            if not self._buttons[index].isHidden():
+            if not self._buttons[index].isHidden() and self._buttons[index].isEnabled():
                 self.set_current_index(index)
                 break
         event.accept()

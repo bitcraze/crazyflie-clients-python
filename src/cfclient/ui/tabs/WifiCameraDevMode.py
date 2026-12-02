@@ -92,8 +92,6 @@ class WifiCameraDevPanel(QWidget):
         self._deck_wifi_channel.setRange(0, 13)
         self._deck_wifi_channel.setSpecialValueText('none')
         self._fake_scan = QPushButton('Fake network scan')
-        self._stream_host = QLineEdit()
-        self._stream_host.setPlaceholderText('empty: look for the deck on the network')
         self._fake_deck_rows = QPushButton('Fake camera deck, exposure in rows')
         self._fake_deck_us = QPushButton('Fake camera deck, exposure in us')
         channel_form = QFormLayout()
@@ -110,9 +108,6 @@ class WifiCameraDevPanel(QWidget):
         layout.addLayout(dialog_buttons)
         layout.addLayout(channel_form)
         layout.addWidget(self._fake_scan)
-        layout.addWidget(QLabel('Video stream: host or address of the camera deck for the Stream button'))
-        layout.addWidget(self._stream_host)
-        self._stream_host.textChanged.connect(lambda text: setattr(self._tab, '_stream_host', text.strip() or None))
         layout.addWidget(QLabel('Camera settings: use a fake deck that follows the firmware rules'))
         layout.addWidget(self._fake_deck_rows)
         layout.addWidget(self._fake_deck_us)
@@ -142,9 +137,8 @@ class WifiCameraDevPanel(QWidget):
         self._apply()
 
     def _use_fake_deck(self, exposure_rows):
-        from cfclient.utils.camera_deck import CameraDeck
-        from cfclient.utils.camera_deck_fake import FakeCameraEndpoint
-        self._tab._deck_controller.attach(CameraDeck(FakeCameraEndpoint(exposure_rows=exposure_rows)))
+        from cfclient.utils.camera_deck_fake import FakeCameraEndpoint, fake_deck
+        self._tab._deck_controller.attach(fake_deck(FakeCameraEndpoint(exposure_rows=exposure_rows)))
 
     def _show_dialog(self):
         from cfclient.ui.dialogs.wifi_dialog import WifiCameraDialog

@@ -27,8 +27,7 @@ from cfclient.ui.camera_deck_controller import CameraDeckController  # noqa: E40
 import importlib  # noqa: E402
 
 tab_module = importlib.import_module('cfclient.ui.tabs.WifiCameraTab')
-from cfclient.utils.camera_deck import CameraDeck  # noqa: E402
-from cfclient.utils.camera_deck_fake import FakeCameraEndpoint, FakeWifi  # noqa: E402
+from cfclient.utils.camera_deck_fake import FakeCameraEndpoint, FakeWifi, fake_deck  # noqa: E402
 from cfclient.utils.camera_wifi import CameraWifi, WifiStatus  # noqa: E402
 from cfclient.utils.wifi_mode import WifiMode  # noqa: E402
 
@@ -44,7 +43,7 @@ def collect(wifi_state_changes, wifi=None, wait=0.3):
     controller.wifiStatusChanged.connect(said.append)
     with mock.patch('cfclient.ui.camera_deck_controller.WIFI_INTERVAL', 0.05), \
             mock.patch('cfclient.ui.camera_deck_controller.FRAME_RATE_INTERVAL', 0.05):
-        controller.attach(CameraDeck(endpoint), wifi)
+        controller.attach(fake_deck(endpoint), wifi)
         for change in wifi_state_changes:
             loop = QEventLoop()
             QTimer.singleShot(300, loop.quit)
@@ -123,28 +122,25 @@ class StatusTextTest(unittest.TestCase):
 
 
 class DeckAddressTest(unittest.TestCase):
-    def address(self, status, host=None):
-        return tab_module.WifiCameraTab._deck_address(SimpleNamespace(_deck_wifi=status, _stream_host=host))
+    def address(self, status):
+        return tab_module.WifiCameraTab._deck_address(SimpleNamespace(_deck_wifi=status))
 
     def test_the_address_the_deck_has_is_used(self):
         self.assertEqual(self.address(status('got_ip', ip='192.168.6.17')), '192.168.6.17')
 
-    def test_without_an_address_the_network_is_searched(self):
+    def test_without_an_address_there_is_none_and_no_other_deck_is_looked_for(self):
         self.assertIsNone(self.address(None))
         self.assertIsNone(self.address(status('connecting')))
         self.assertIsNone(self.address(status('disconnected', ip='192.168.6.17')))
 
-    def test_a_host_that_was_set_wins(self):
-        self.assertEqual(self.address(status('got_ip', ip='192.168.6.17'), host='deck.local'), 'deck.local')
-
 
 class StreamButtonTest(unittest.TestCase):
-    def button(self, deck_connected, pc_connected, streaming=False, state='stopped', crazyflie=True, host=None):
+    def button(self, deck_connected, pc_connected, streaming=False, state='stopped', crazyflie=True):
         button = mock.Mock()
         fake = SimpleNamespace(streamButton=button, _deck_connected=deck_connected, _pc_connected=pc_connected,
-                               _isConnected=crazyflie, _streaming=streaming, _stream_host=host,
+                               _isConnected=crazyflie, _streaming=streaming,
                                _stream_controller=mock.Mock(**{'state.return_value': state}))
-        tab_module.WifiCameraTab._update_stream_button_state(fake)
+        tab_module.WifiCameraTab._update_stream_button(fake)
         tip = button.setToolTip.call_args.args[0] if button.setToolTip.called else ''
         return button.setEnabled.call_args.args[0], tip
 
@@ -160,11 +156,6 @@ class StreamButtonTest(unittest.TestCase):
 
     def test_enabled_when_both_are_on_the_network(self):
         self.assertTrue(self.button(True, True)[0])
-
-    def test_enabled_with_an_address_that_was_typed(self):
-        enabled, tip = self.button(False, False, crazyflie=False, host='192.168.6.72')
-        self.assertTrue(enabled)
-        self.assertIn('192.168.6.72', tip)
 
     def test_enabled_to_stop_the_video_whatever_the_status_says(self):
         self.assertTrue(self.button(False, False, streaming=True, state='streaming')[0])
@@ -205,6 +196,55 @@ class NotConnectedTest(unittest.TestCase):
         self.assertEqual(t.videoPlaceholderHintLabel.text(), tab_module.NOT_CONNECTED_HINT)
         self.assertTrue(t.wifiSettingsButton.isHidden())             # nothing to open without a Crazyflie
         self.assertTrue(t.wifiDeckLabel.isHidden() and t.wifiPcLabel.isHidden())
+
+    def test_the_video_is_replaced_by_the_placeholder_when_the_crazyflie_is_lost(self):
+        t = self.tab
+        t._isConnected = True
+        t._stream_state_changed('streaming', '')
+        self.assertTrue(t._streaming)
+        t._connection_lost('radio://0/80/2M', 'Too many packets lost')
+        t.disconnected('radio://0/80/2M')
+        QApplication.processEvents()
+        self.assertFalse(t._streaming)
+        self.assertTrue(t._video.isHidden())
+        self.assertEqual(t.videoPlaceholderTitleLabel.text(), tab_module.NOT_CONNECTED_TITLE)
+
+    def test_the_video_goes_on_when_the_client_disconnects_on_purpose(self):
+        t = self.tab
+        t._isConnected = True
+        t._stream_state_changed('streaming', '')
+        t.disconnected('radio://0/80/2M')
+        QApplication.processEvents()
+        self.assertTrue(t._streaming)
+        self.assertFalse(t._video.isHidden())
+
+    def test_the_settings_are_at_the_right_edge_and_the_video_is_as_large_as_the_window_allows(self):
+        t = self.tab
+        t.resize(1500, 700)
+        t.show()
+        QApplication.processEvents()
+        margins = t.layout().contentsMargins()
+        self.assertEqual(t.cameraSettingsBox.geometry().right() + 1, t.width() - margins.right())
+        # A wide window is limited by its height, a high one by its width
+        wide = t.videoFrame.width()
+        self.assertAlmostEqual(wide / t.videoFrame.height(), tab_module.VIDEO_ASPECT, delta=0.05)
+        t.resize(1000, 1000)
+        QApplication.processEvents()
+        self.assertEqual(t.cameraSettingsBox.geometry().right() + 1, t.width() - margins.right())
+        self.assertLess(t.videoFrame.width(), wide)
+        t.hide()
+
+    def test_the_video_is_resized_when_the_controls_below_it_change_size(self):
+        t = self.tab
+        t.resize(1500, 700)
+        t.show()
+        QApplication.processEvents()
+        before = t.videoFrame.height()
+        t.commanderBox.setMinimumHeight(t.commanderBox.height() + 80)
+        QApplication.processEvents()
+        QApplication.processEvents()
+        self.assertLess(t.videoFrame.height(), before)
+        t.hide()
 
     def test_the_settings_can_be_looked_at_but_not_changed(self):
         t = self.tab
@@ -306,34 +346,6 @@ class NotConnectedTest(unittest.TestCase):
         t._deck_connected = t._pc_connected = True
         t._update_camera_status()
         self.assertTrue(t.wifiSettingsButton.isHidden())
-
-    def test_a_typed_address_makes_the_video_possible_without_the_deck_telling_it(self):
-        t = self.tab
-        self.assertFalse(t.streamButton.isEnabled())
-        self.assertTrue(t.set_stream_host(' 192.168.6.72 '))
-        self.assertTrue(t.streamButton.isEnabled())
-        self.assertEqual(t._deck_address(), '192.168.6.72')
-        self.assertIn('192.168.6.72', t.videoPlaceholderHintLabel.text())
-        self.assertIn('192.168.6.72', t.addressButton.toolTip())
-        self.assertTrue(t.set_stream_host(''))                      # empty goes back to the deck's own address
-        self.assertFalse(t.streamButton.isEnabled())
-        self.assertIsNone(t._deck_address())
-
-    def test_an_address_that_is_not_one_is_refused_and_nothing_changes(self):
-        t = self.tab
-        t.set_stream_host('192.168.6.72')
-        for bad in ('bccam-0f4696.local', '300.1.1.1', '192.168.6', 'hello'):
-            self.assertFalse(t.set_stream_host(bad), bad)
-        self.assertEqual(t._deck_address(), '192.168.6.72')
-
-    def test_the_address_cannot_be_changed_while_the_video_runs(self):
-        t = self.tab
-        t._streaming = True
-        t._update_stream_button()
-        self.assertFalse(t.addressButton.isEnabled())
-        t._streaming = False
-        t._update_stream_button()
-        self.assertTrue(t.addressButton.isEnabled())
 
     def test_a_video_that_runs_can_be_stopped_without_a_crazyflie(self):
         t = self.tab

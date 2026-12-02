@@ -111,11 +111,10 @@ class CameraStreamController(QObject):
         if not quiet:
             self._set_state('stopped', '')
 
-    def start_recording(self, path, rotate=False):
-        """Record the frames that come to a file, which says that the picture is to be turned half a turn if rotate is
-        set, like the picture that is shown. The frames themselves are saved as they came."""
+    def start_recording(self, path):
+        """Record the frames that come to a file, as they came"""
         self.stop_recording()
-        self._recorder = CameraRecorder(path, rotated=rotate, on_finished=self._recording_finished)
+        self._recorder = CameraRecorder(path, on_finished=self._recording_finished)
 
     def stop_recording(self):
         """Stop the recording and close the file. Returns the RecordingResult, None if nothing was being recorded."""

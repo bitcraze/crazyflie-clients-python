@@ -5,27 +5,33 @@ firmware. Run with: uv run python -m unittest discover test
 
 import unittest
 
+from cflib.crazyflie.apiservice import ValueType
+
 from cfclient.utils import camera_deck
-from cfclient.utils.camera_deck import CameraDeck, CameraDeckError, Framing, check_framing, valid_scales
+from cfclient.utils.camera_deck import (DEFAULT_FRAMING, CameraDeckError, CameraFraming, check_framing, crop_steps,
+                                        output_size, valid_scales)
+from cfclient.utils.camera_deck_fake import ROW_US, FakeCameraEndpoint, _pack_framing, fake_deck
 
-if not camera_deck.API_SERVICE_AVAILABLE:
-    raise unittest.SkipTest('cflib without the API service')
-
-from cfclient.utils.camera_deck_fake import ROW_US, FakeCameraEndpoint  # noqa: E402
+# Mirror and flip are settings of the deck that cflib may not have yet, and then they are not available
+LIB_HAS_ORIENTATION = hasattr(fake_deck()._camera, 'mirror')
+NOT_IN_CFLIB = set() if LIB_HAS_ORIENTATION else {'mirror', 'flip'}
 
 
 class FramingTest(unittest.TestCase):
-    def test_pack_matches_the_firmware_layout(self):
-        framing = Framing((2, 4, 1280, 720), (1, 2), (1, 1), (2, 3))
+    def test_cflib_sends_the_layout_the_firmware_reads(self):
+        endpoint = FakeCameraEndpoint()
+        deck = fake_deck(endpoint)
+        deck.set('framing', CameraFraming((2, 4, 1248, 704), (1, 2), (1, 1), (2, 2)))
         # u16 x, y, width, height little endian, then skip x, y, binning x, y, scale x, y
-        self.assertEqual(framing.pack(), bytes.fromhex('0200 0400 0005 d002 01 02 01 01 02 03'.replace(' ', '')))
-        self.assertEqual(Framing.unpack(framing.pack()), framing)
+        expected = bytes.fromhex('0200 0400 e004 c002 01 02 01 01 02 02'.replace(' ', ''))
+        self.assertEqual(endpoint._state['camera.framing'], expected)
+        self.assertEqual(deck.get('framing'), CameraFraming((2, 4, 1248, 704), (1, 2), (1, 1), (2, 2)))
 
     def test_default_is_accepted(self):
-        self.assertIsNone(check_framing(Framing.default()))
+        self.assertIsNone(check_framing(DEFAULT_FRAMING))
 
     def test_rejected(self):
-        default = Framing.default()
+        default = DEFAULT_FRAMING
         for framing, text in (
             (default._replace(crop=(1, 0, 1280, 720)), 'even'),
             (default._replace(crop=(0, 0, 1270, 720)), 'multiples of 16x8'),
@@ -45,28 +51,61 @@ class FramingTest(unittest.TestCase):
         self.assertEqual(valid_scales(640, 360), [1])
         self.assertEqual(valid_scales(128, 64), [1])         # too small after scaling
 
+    def test_the_steps_of_the_crop_window_grow_with_skip_and_binning(self):
+        self.assertEqual(crop_steps(), (16, 8))
+        self.assertEqual(crop_steps((3, 2), (1, 1)), (48, 16))
+        self.assertEqual(crop_steps((1, 2), (2, 1)), (32, 16))
+
+    def test_a_window_that_fits_the_steps_is_accepted_and_one_that_does_not_is_not(self):
+        for skip, binning, width, height, ok in (
+                ((2, 2), (1, 1), 1280, 720, True),
+                ((3, 1), (1, 1), 1248, 720, True),
+                ((3, 1), (1, 1), 1280, 720, False),         # 1280 is not a multiple of 48
+                ((1, 3), (1, 1), 1280, 720, True),          # 720 is a multiple of 24
+                ((1, 4), (1, 1), 1280, 720, False),         # but not of 32
+                ((1, 2), (2, 1), 1280, 720, True),
+                ((1, 1), (2, 1), 1264, 720, False)):        # 1264 is not a multiple of 32
+            framing = CameraFraming((0, 0, width, height), skip, binning, (1, 1))
+            self.assertEqual(check_framing(framing) is None, ok, msg=framing)
+
+    def test_the_scales_on_offer_follow_skip_binning_and_where_the_window_starts(self):
+        self.assertEqual(valid_scales(1280, 720, skip=(2, 2)), [1])                  # 640 x 360, then nothing divides
+        self.assertEqual(valid_scales(1280, 704, binning=(2, 1)), [1, 2, 4])
+        self.assertEqual(valid_scales(1280, 704, binning=(2, 1), x=0), [1, 2, 4])
+        self.assertEqual(valid_scales(1152, 704, binning=(2, 1), x=8), [1, 2])       # a quarter needs x % 16 == 0
+        self.assertEqual(valid_scales(1152, 704, binning=(2, 1), x=16), [1, 2, 4])
+
+    def test_output_size_with_skip_and_binning(self):
+        self.assertEqual(output_size(CameraFraming((0, 0, 1280, 720), (1, 2), (2, 1), (1, 1))), (640, 360))
+
     def test_output_size(self):
-        self.assertEqual(Framing.default()._replace(scale=(2, 2)).output_size(), (640, 360))
+        self.assertEqual(output_size(DEFAULT_FRAMING._replace(scale=(2, 2))), (640, 360))
 
 
 class SettingsTest(unittest.TestCase):
     """The firmware of today takes the exposure in sensor rows, the length of a row depends on the framing"""
 
     def test_exposure_is_in_microseconds(self):
-        deck = CameraDeck(FakeCameraEndpoint())
+        deck = fake_deck(FakeCameraEndpoint())
         deck.set('auto_exposure', False)
         self.assertEqual(deck.apply('exposure_time', 10000), 10005)    # the deck rounds to whole rows
 
-    def test_a_firmware_with_the_exposure_in_rows_is_refused(self):
-        deck = CameraDeck(FakeCameraEndpoint(exposure_rows=True))
-        for action in (lambda: deck.get('exposure_time'), lambda: deck.set('exposure_time', 10000)):
-            with self.assertRaises(CameraDeckError) as raised:
-                action()
-            self.assertEqual(raised.exception.kind, 'unavailable')
+    def test_a_firmware_with_the_exposure_in_rows_is_not_available(self):
+        """cflib checks the type of what it reads, so the exposure of the first firmware, in rows, is not taken for
+        microseconds: it is not available, and the panel greys it out. Setting it is refused by the deck."""
+        deck = fake_deck(FakeCameraEndpoint(exposure_rows=True))
+        with self.assertRaises(CameraDeckError) as raised:
+            deck.get('exposure_time')
+        self.assertEqual(raised.exception.kind, 'unavailable')
+        self.assertIn('exposure_time', deck.read_all()[1])
+        deck.set('auto_exposure', False)
+        with self.assertRaises(CameraDeckError) as raised:
+            deck.set('exposure_time', 10000)
+        self.assertEqual(raised.exception.kind, 'rejected')
 
     def test_anti_flicker_is_one_setting_made_of_two(self):
         endpoint = FakeCameraEndpoint()
-        deck = CameraDeck(endpoint)
+        deck = fake_deck(endpoint)
         self.assertEqual(deck.get('anti_flicker'), '50hz')
         deck.set('anti_flicker', '60hz')
         self.assertEqual(deck.get('anti_flicker'), '60hz')
@@ -79,7 +118,7 @@ class SettingsTest(unittest.TestCase):
             deck.set('anti_flicker', '55hz')
 
     def test_anti_flicker_missing_on_an_older_firmware(self):
-        deck = CameraDeck(FakeCameraEndpoint(without=('camera.anti_flicker', 'camera.mains_frequency')))
+        deck = fake_deck(FakeCameraEndpoint(without=('camera.anti_flicker', 'camera.mains_frequency')))
         with self.assertRaises(CameraDeckError) as raised:
             deck.get('anti_flicker')
         self.assertEqual(raised.exception.kind, 'unavailable')
@@ -88,7 +127,7 @@ class SettingsTest(unittest.TestCase):
         self.assertNotIn('anti_flicker', values)
 
     def test_frame_rate_ceiling(self):
-        deck = CameraDeck(FakeCameraEndpoint())
+        deck = fake_deck(FakeCameraEndpoint())
         self.assertIsNone(deck.get('max_frame_rate'))                   # no ceiling to start with
         self.assertEqual(deck.get('frame_rate'), 30)
         self.assertEqual(deck.apply('max_frame_rate', 10), 10)
@@ -101,41 +140,163 @@ class SettingsTest(unittest.TestCase):
 
     def test_frame_rate_is_only_read(self):
         with self.assertRaises(CameraDeckError) as raised:
-            CameraDeck(FakeCameraEndpoint()).set('frame_rate', 15)
+            fake_deck(FakeCameraEndpoint()).set('frame_rate', 15)
         self.assertEqual(raised.exception.kind, 'rejected')
 
     def test_a_long_exposure_lowers_the_frame_rate(self):
-        deck = CameraDeck(FakeCameraEndpoint())
+        deck = fake_deck(FakeCameraEndpoint())
         deck.set('auto_exposure', False)
         deck.set('exposure_time', 200000)
         self.assertEqual(deck.get('frame_rate'), 5)
 
     def test_every_setting_is_read(self):
-        values, unavailable, errors = CameraDeck(FakeCameraEndpoint()).read_all()
-        self.assertEqual((unavailable, errors), (set(), {}))
-        for name in ('anti_flicker', 'anti_flicker_force_min', 'max_frame_rate', 'frame_rate', 'exposure_time'):
+        values, unavailable, errors = fake_deck(FakeCameraEndpoint()).read_all()
+        self.assertEqual((unavailable, errors), (NOT_IN_CFLIB, {}))
+        for name in ('anti_flicker', 'anti_flicker_force_min', 'max_frame_rate', 'frame_rate', 'exposure_time', 'gain',
+                     'gain_digital', 'ae_target', 'ae_detect_range', 'ae_converge_range', 'ae_speed', 'ae_max_periods',
+                     'ae_zones', 'ae_brightness'):
             self.assertIn(name, values)
+
+
+class SetFramingTest(unittest.TestCase):
+    def test_skip_and_binning_are_set_and_the_rest_stays(self):
+        deck = fake_deck(FakeCameraEndpoint())
+        deck.set_framing(crop=(0, 0, 1280, 704), scale=1, skip=(1, 2), binning=(2, 1))
+        got = deck.get('framing')
+        self.assertEqual((got.skip, got.binning, got.scale), ((1, 2), (2, 1), (1, 1)))
+        deck.set_framing(scale=2)
+        got = deck.get('framing')
+        self.assertEqual((got.skip, got.binning, got.scale), ((1, 2), (2, 1), (2, 2)))
+
+    def test_what_does_not_fit_is_refused(self):
+        deck = fake_deck(FakeCameraEndpoint())
+        with self.assertRaises(CameraDeckError):
+            deck.set_framing(skip=(2, 1), binning=(2, 1))
+
+
+class OrientationTest(unittest.TestCase):
+    """Mirror and flip are settings of the deck that cflib may not have yet: then they are not available, which the
+    panel shows by greying them out, and they work as soon as cflib has them"""
+
+    def setUp(self):
+        self.deck = fake_deck(FakeCameraEndpoint())
+
+    @unittest.skipIf(LIB_HAS_ORIENTATION, 'this cflib has mirror and flip')
+    def test_without_them_in_cflib_they_are_not_available(self):
+        values, unavailable, errors = self.deck.read_all()
+        self.assertTrue({'mirror', 'flip'} <= unavailable)
+        with self.assertRaises(CameraDeckError) as raised:
+            self.deck.set('mirror', True)
+        self.assertEqual(raised.exception.kind, 'unavailable')
+
+    @unittest.skipUnless(LIB_HAS_ORIENTATION, 'this cflib has no mirror and flip yet')
+    def test_the_picture_is_upright_until_it_is_mirrored_or_flipped(self):
+        self.assertEqual((self.deck.get('mirror'), self.deck.get('flip')), (False, False))
+
+    @unittest.skipUnless(LIB_HAS_ORIENTATION, 'this cflib has no mirror and flip yet')
+    def test_mirror_and_flip_are_set_apart(self):
+        self.assertEqual(self.deck.apply('mirror', True), True)
+        self.assertEqual((self.deck.get('mirror'), self.deck.get('flip')), (True, False))
+        self.assertEqual(self.deck.apply('flip', True), True)
+        self.assertEqual(self.deck.apply('mirror', False), False)
+        self.assertEqual((self.deck.get('mirror'), self.deck.get('flip')), (False, True))
+
+
+class GainTest(unittest.TestCase):
+    def setUp(self):
+        self.deck = fake_deck(FakeCameraEndpoint())
+
+    def refused(self, action, kind):
+        with self.assertRaises(CameraDeckError) as raised:
+            action()
+        self.assertEqual(raised.exception.kind, kind)
+
+    def test_the_analog_gain_is_in_times_and_set_in_sixteenths(self):
+        self.assertEqual(self.deck.get('gain'), 1.5)                          # 24 sixteenths
+        self.deck.set('auto_exposure', False)
+        self.assertEqual(self.deck.apply('gain', 2.0), 2.0)
+        self.assertEqual(self.deck.apply('gain', 16.0), 16.0)
+
+    def test_a_gain_outside_what_the_sensor_has_is_cut_to_it(self):
+        self.deck.set('auto_exposure', False)
+        self.assertEqual(self.deck.apply('gain', 99), 16.0)
+        self.assertEqual(self.deck.apply('gain', 0.5), 17 / 16)
+
+    def test_the_digital_gain_is_1_2_or_4(self):
+        self.deck.set('auto_exposure', False)
+        for value in (2, 4, 1):
+            self.assertEqual(self.deck.apply('gain_digital', value), value)
+        self.refused(lambda: self.deck.set('gain_digital', 3), 'rejected')
+
+    def test_both_gains_are_refused_while_auto_exposure_is_on(self):
+        self.refused(lambda: self.deck.set('gain', 2.0), 'busy')
+        self.refused(lambda: self.deck.set('gain_digital', 2), 'busy')
+
+
+class AutoExposureTest(unittest.TestCase):
+    def setUp(self):
+        self.deck = fake_deck(FakeCameraEndpoint())
+
+    def refused(self, action, kind='rejected'):
+        with self.assertRaises(CameraDeckError) as raised:
+            action()
+        self.assertEqual(raised.exception.kind, kind)
+
+    def test_it_starts_with_the_values_the_firmware_has(self):
+        values, _, _ = self.deck.read_all()
+        for name, value in camera_deck.AE_DEFAULTS.items():
+            self.assertEqual(values[name], value, name)
+
+    def test_the_settings_are_changed_with_no_need_to_turn_auto_exposure_off(self):
+        for name, value in (('ae_target', 100), ('ae_speed', 15), ('ae_detect_range', 127), ('ae_converge_range', 0),
+                            ('ae_max_periods', 32)):
+            self.assertEqual(self.deck.apply(name, value), value, name)
+
+    def test_values_the_deck_does_not_take_are_refused_by_it(self):
+        self.refused(lambda: self.deck.set('ae_speed', 16))
+        self.refused(lambda: self.deck.set('ae_detect_range', 128))
+        self.refused(lambda: self.deck.set('ae_max_periods', 0))
+        self.refused(lambda: self.deck.set('ae_max_periods', 33))
+
+    def test_the_zones_are_16_weights_of_0_to_3_and_one_has_to_count(self):
+        zones = tuple(range(4)) * 4
+        self.assertEqual(self.deck.apply('ae_zones', zones), zones)
+        self.refused(lambda: self.deck.set('ae_zones', (1,) * 15))
+        self.refused(lambda: self.deck.set('ae_zones', (4,) + (1,) * 15))
+        self.refused(lambda: self.deck.set('ae_zones', (0,) * 16))
+
+    def test_the_measured_brightness_is_only_read(self):
+        self.assertEqual(self.deck.get('ae_brightness'), 68)
+        self.refused(lambda: self.deck.set('ae_brightness', 10))
+
+    def test_a_firmware_without_them_says_so_for_each(self):
+        without = ['camera.gain_analog', 'camera.gain_digital', 'camera.auto_exposure_target',
+                   'camera.auto_exposure_zone_weights', 'camera.auto_exposure_brightness']
+        values, unavailable, errors = fake_deck(FakeCameraEndpoint(without=without)).read_all()
+        self.assertEqual(unavailable, {'gain', 'gain_digital', 'ae_target', 'ae_zones', 'ae_brightness'} | NOT_IN_CFLIB)
+        self.assertEqual(errors, {})
+        self.assertIn('ae_speed', values)
 
 
 class CameraDeckTest(unittest.TestCase):
     def setUp(self):
         self.endpoint = FakeCameraEndpoint()
-        self.deck = CameraDeck(self.endpoint)
+        self.deck = fake_deck(self.endpoint)
 
     def test_read_all(self):
         values, unavailable, errors = self.deck.read_all()
-        self.assertEqual(unavailable, set())
+        self.assertEqual(unavailable, NOT_IN_CFLIB)
         self.assertEqual(errors, {})
         self.assertEqual(values['color_mode'], 'color')
-        self.assertEqual(values['framing'], Framing.default())
+        self.assertEqual(values['framing'], DEFAULT_FRAMING)
         self.assertTrue(values['auto_exposure'])
         self.assertAlmostEqual(values['wb_gain_red'], 0x188 / 256)
         self.assertAlmostEqual(values['exposure_time'], 10000, delta=ROW_US)
 
     def test_missing_paths_are_unavailable(self):
-        deck = CameraDeck(FakeCameraEndpoint(without=('camera.red_gain', 'camera.color')))
+        deck = fake_deck(FakeCameraEndpoint(without=('camera.red_gain', 'camera.color')))
         values, unavailable, errors = deck.read_all()
-        self.assertEqual(unavailable, {'wb_gain_red', 'color_mode'})
+        self.assertEqual(unavailable, {'wb_gain_red', 'color_mode'} | NOT_IN_CFLIB)
         self.assertNotIn('wb_gain_red', values)
         self.assertEqual(errors, {})
 
@@ -173,9 +334,9 @@ class CameraDeckTest(unittest.TestCase):
         self.assertAlmostEqual(self.deck.apply('wb_gain_blue', 10), camera_deck.GAIN_MAX_RAW / 256)
 
     def test_set_framing_keeps_the_rest(self):
-        self.deck.set('framing', Framing((0, 0, 1280, 720), (1, 1), (1, 1), (1, 1)))
-        self.endpoint.set('camera.framing', Framing((0, 0, 1280, 720), (2, 1), (1, 1), (1, 1)).pack(),
-                          camera_deck.ValueType.BYTES)
+        self.deck.set('framing', CameraFraming((0, 0, 1280, 720), (1, 1), (1, 1), (1, 1)))
+        self.endpoint.set('camera.framing', _pack_framing(CameraFraming((0, 0, 1280, 720), (2, 1), (1, 1), (1, 1))),
+                          ValueType.BYTES)
         framing = self.deck.set_framing(crop=(16, 8, 640, 352))
         self.assertEqual(framing.crop, (16, 8, 640, 352))
         self.assertEqual(framing.skip, (2, 1))    # not touched

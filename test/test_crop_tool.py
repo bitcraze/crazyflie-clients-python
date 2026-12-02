@@ -56,7 +56,7 @@ class PanelTest(unittest.TestCase):
     def test_a_box_becomes_the_crop_window_and_is_sent_like_typed_numbers(self):
         panel, sent = panel_with_signals()
         panel.apply_selection((0, 0, 640, 360), (1280, 720))
-        self.assertEqual(sent[-1], ('framing', ((0, 0, 640, 360), 1)))
+        self.assertEqual(sent[-1], ('framing', ((0, 0, 640, 360), 1, (1, 1), (1, 1))))
         self.assertEqual(panel._current_crop(), (0, 0, 640, 360))
 
     def test_a_second_box_is_a_part_of_the_window_that_is_set(self):
@@ -132,7 +132,6 @@ class TabTest(unittest.TestCase):
 
     def test_a_box_drawn_on_the_video_is_asked_of_the_deck(self):
         t = self.tab
-        t._video.set_rotated(False)
         t.set_streaming(True)
         self.button().click()
         self.assertTrue(t._video.is_selecting())
@@ -142,22 +141,11 @@ class TabTest(unittest.TestCase):
         self.assertFalse(self.button().isChecked())
         name, value = t._deck_controller.request.call_args.args
         self.assertEqual(name, 'framing')
-        crop, scale = value
+        crop, scale, skip, binning = value
         self.assertLessEqual(crop[0], 8)
         self.assertLessEqual(crop[1], 8)
         self.assertAlmostEqual(crop[2], 640, delta=16)
         self.assertAlmostEqual(crop[3], 360, delta=8)
-
-    def test_the_picture_is_shown_turned_so_the_top_left_of_it_is_the_bottom_right_of_the_view(self):
-        t = self.tab
-        self.assertTrue(t._video._rotated)               # as the tab shows the video of a deck that is upside down
-        t.set_streaming(True)
-        self.button().click()
-        width, height = t._video.width(), t._video.height()
-        self.draw((2, 2), (2 + width // 2, 2 + height // 2))
-        crop = t._deck_controller.request.call_args.args[1][0]
-        self.assertAlmostEqual(crop[0] + crop[2], VIEW_WIDTH, delta=16)
-        self.assertAlmostEqual(crop[1] + crop[3], VIEW_HEIGHT, delta=16)
 
     def test_stopping_the_video_ends_the_choice(self):
         t = self.tab

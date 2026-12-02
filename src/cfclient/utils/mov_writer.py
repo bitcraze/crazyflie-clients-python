@@ -32,8 +32,6 @@ Writes a Motion JPEG video in a QuickTime (.mov) file.
 The JPEGs of the camera deck are written as they came, byte for byte, so nothing is encoded again, and every frame has
 the time it came at, so that the video lasts as long as the recording did and a gap in the stream is a gap in the
 video. Nothing is made up to fill it, which an AVI would have needed, as it has one frame rate for the whole file.
-A picture that is upside down is not turned either: the file says that it is to be shown turned half a turn, which
-QuickTime, VLC and ffmpeg do, and the pixels stay as the camera made them.
 
 The frames are written first and the index (the 'moov' atom) when the file is closed, so a recording that is cut off
 before that, for example by a crash, cannot be played. The file is limited to 4 GB by its 32 bit offsets, so MAX_BYTES
@@ -75,18 +73,10 @@ def _pascal(text, length=None):
     return data.ljust(length, b'\0') if length else data
 
 
-def rotation_matrix(width, height, rotated):
-    """The matrix that shows the track turned half a turn about its center, or as it is"""
-    if not rotated:
-        return IDENTITY_MATRIX
-    return (-0x00010000 & 0xFFFFFFFF, 0, 0, 0, -0x00010000 & 0xFFFFFFFF, 0, width << 16, height << 16, 0x40000000)
-
-
 class MjpegMovWriter:
-    def __init__(self, path, width, height, rotated=False):
+    def __init__(self, path, width, height):
         self.width = width
         self.height = height
-        self.rotated = rotated
         self.frames = 0
         self._samples = []          # (offset in the file, size)
         self._times = []            # when each frame came, in seconds
@@ -139,9 +129,8 @@ class MjpegMovWriter:
         mvhd = _full(b'mvhd', struct.pack('>IIII', UNKNOWN_DATE, UNKNOWN_DATE, MOVIE_TIME_SCALE, movie_duration),
                      struct.pack('>IH', 0x00010000, 0x0100), bytes(10), struct.pack('>9I', *IDENTITY_MATRIX),
                      bytes(24), struct.pack('>I', 2))
-        matrix = rotation_matrix(width, height, self.rotated)
         tkhd = _full(b'tkhd', struct.pack('>IIIII', UNKNOWN_DATE, UNKNOWN_DATE, 1, 0, movie_duration), bytes(8),
-                     struct.pack('>hhhH', 0, 0, 0, 0), struct.pack('>9I', *matrix),
+                     struct.pack('>hhhH', 0, 0, 0, 0), struct.pack('>9I', *IDENTITY_MATRIX),
                      struct.pack('>II', width << 16, height << 16), flags=0x000007)
         mdhd = _full(b'mdhd', struct.pack('>IIIIHH', UNKNOWN_DATE, UNKNOWN_DATE, TIME_SCALE, total, 0x55C4, 0))
         hdlr = _full(b'hdlr', b'mhlr', b'vide', bytes(12), _pascal('Video'))

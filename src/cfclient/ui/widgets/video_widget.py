@@ -28,11 +28,10 @@
 
 """
 Shows the frames of a video stream, scaled to fill the widget, with a line of text over the corner for the numbers.
-The picture can be turned half a turn, for a camera that is mounted upside down.
 The widget is as large as the picture, so nothing is cropped or stretched.
 
 A box can be drawn on the picture to choose a part of it: the widget turns the box into pixels of the picture as the
-camera made it, also when it is shown turned, and tells where it is. What to do with it is up to the user of the widget.
+camera made it, and tells where it is. What to do with it is up to the user of the widget.
 """
 
 from PyQt6.QtCore import QPoint, QRect, QRectF, QSize, Qt, pyqtSignal
@@ -66,13 +65,7 @@ class VideoWidget(QWidget):
         self._image = None
         self._overlay = ''
         self._banner = ''
-        self._rotated = False
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
-
-    def set_rotated(self, rotated):
-        """Show the picture turned half a turn, for a camera that is mounted upside down"""
-        self._rotated = rotated
-        self.update()
 
     def set_image(self, image):
         self._image = image
@@ -139,22 +132,16 @@ class VideoWidget(QWidget):
                      abs(self._drag_end.y() - self._drag_start.y()))
 
     def _to_picture(self, rect):
-        """A box in coordinates of the widget as a box in pixels of the picture (QRectF), which is not turned"""
+        """A box in coordinates of the widget as a box in pixels of the picture (QRectF)"""
         scale_x = self._image.width() / self.width()
         scale_y = self._image.height() / self.height()
-        x, y, width, height = rect.x(), rect.y(), rect.width(), rect.height()
-        if self._rotated:
-            x, y = self.width() - (x + width), self.height() - (y + height)
-        return QRectF(x * scale_x, y * scale_y, width * scale_x, height * scale_y)
+        return QRectF(rect.x() * scale_x, rect.y() * scale_y, rect.width() * scale_x, rect.height() * scale_y)
 
     def _to_widget(self, rect):
         """The other way round of _to_picture()"""
         scale_x = self.width() / self._image.width()
         scale_y = self.height() / self._image.height()
-        x, y, width, height = rect.x() * scale_x, rect.y() * scale_y, rect.width() * scale_x, rect.height() * scale_y
-        if self._rotated:
-            x, y = self.width() - (x + width), self.height() - (y + height)
-        return QRectF(x, y, width, height)
+        return QRectF(rect.x() * scale_x, rect.y() * scale_y, rect.width() * scale_x, rect.height() * scale_y)
 
     def _box_to_show(self):
         """The box to draw, in coordinates of the widget, and its text. Snapped to what it will be, if it can be."""
@@ -211,12 +198,7 @@ class VideoWidget(QWidget):
 
     def _draw_picture(self, painter):
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        painter.save()
-        if self._rotated:
-            painter.translate(self.width(), self.height())
-            painter.rotate(180)
         painter.drawImage(self.rect(), self._image)
-        painter.restore()
 
     def _draw_selection(self, painter):
         """The picture dimmed, with the box on it as it is: what is outside is not used"""

@@ -33,7 +33,7 @@ The ways a WiFi camera deck can be connected.
 from enum import Enum
 
 __author__ = 'Bitcraze AB'
-__all__ = ['WifiMode']
+__all__ = ['AddressMode', 'WifiMode']
 
 
 class WifiMode(Enum):
@@ -43,3 +43,13 @@ class WifiMode(Enum):
     CREATE = 2
     # The deck does both at once, not tested on the deck yet
     BOTH = 3
+
+
+class AddressMode(Enum):
+    """How the camera deck gets its address on the network, the network settings next to the Wifi mode"""
+    # The deck hands out addresses to the devices on its own network (DHCP server), which an access point needs
+    SHARED = 1
+    # The deck asks the network for an address (DHCP client)
+    AUTO = 2
+    # The deck is told its address, netmask and gateway
+    MANUAL = 3

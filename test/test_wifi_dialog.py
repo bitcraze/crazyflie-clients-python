@@ -20,9 +20,10 @@ if not camera_wifi.WIFI_API_AVAILABLE:
 
 from cflib.crazyflie.wifi import WifiState  # noqa: E402
 
-from cfclient.ui.dialogs.wifi_dialog import WifiCameraDialog, networks_from_scan  # noqa: E402
+from cfclient.ui.dialogs.wifi_dialog import WifiCameraDialog, manual_address_problem, networks_from_scan  # noqa: E402
 from cfclient.utils.camera_deck_fake import FakeCameraEndpoint, FakeWifi  # noqa: E402
 from cfclient.utils.camera_wifi import AccessPoint, CameraWifi  # noqa: E402
+from cfclient.utils.wifi_mode import AddressMode, WifiMode  # noqa: E402
 
 app = QApplication.instance() or QApplication([])
 
@@ -283,6 +284,119 @@ class JoinTest(unittest.TestCase):
         dialog._on_create_clicked()
         self.assertIn('cannot create a network yet', dialog.statusHintLabel.text())
         self.assertEqual(dialog.createPasswordEdit.text(), '')
+
+
+class ManualAddressProblemTest(unittest.TestCase):
+    def test_an_address_that_fits_is_fine(self):
+        self.assertIsNone(manual_address_problem('192.168.1.50', '255.255.255.0', '192.168.1.1'))
+
+    def test_what_is_not_typed_yet_is_not_a_problem(self):
+        self.assertIsNone(manual_address_problem('', '', ''))
+        self.assertIsNone(manual_address_problem('192.168.1.50', '', ''))
+
+    def test_each_part_is_checked(self):
+        self.assertIn('IPv4 address', manual_address_problem('192.168.1', '255.255.255.0', '192.168.1.1'))
+        self.assertIn('netmask', manual_address_problem('192.168.1.50', '255.255.0', '192.168.1.1'))
+        self.assertIn('netmask', manual_address_problem('192.168.1.50', '255.0.255.0', '192.168.1.1'))
+        self.assertIn('netmask', manual_address_problem('192.168.1.50', '0.0.0.0', '192.168.1.1'))
+        self.assertIn('gateway', manual_address_problem('192.168.1.50', '255.255.255.0', 'router'))
+
+    def test_the_gateway_has_to_be_on_the_network_of_the_address(self):
+        self.assertIn('same network', manual_address_problem('192.168.1.50', '255.255.255.0', '192.168.2.1'))
+
+    def test_the_address_of_the_whole_network_is_not_one_to_use(self):
+        self.assertIn('whole network', manual_address_problem('192.168.1.0', '255.255.255.0', '192.168.1.1'))
+        self.assertIn('whole network', manual_address_problem('192.168.1.255', '255.255.255.0', '192.168.1.1'))
+
+
+class WifiAndNetworkSettingsTest(unittest.TestCase):
+    def dialog(self):
+        dialog = ScanButtonTest.dialog(self, scan_seconds=0.02, join_seconds=0.2)
+        dialog.show()
+        return dialog
+
+    def enabled(self, dialog):
+        return [button.isEnabled() for button in dialog._address_selector._buttons]
+
+    def test_the_wifi_modes_are_infrastructure_and_access_point(self):
+        dialog = self.dialog()
+        self.assertEqual(len(dialog._mode_selector._buttons), 2)
+        self.assertEqual(dialog._wifi_mode(), WifiMode.JOIN)
+        self.assertFalse(dialog.joinPanel.isHidden())
+        self.assertTrue(dialog.createPanel.isHidden())
+        self.assertFalse(dialog.connectButton.isHidden())
+        self.assertTrue(dialog.createButton.isHidden())
+
+    def test_an_access_point_has_its_own_network_and_shares_addresses(self):
+        dialog = self.dialog()
+        dialog._mode_selector.set_current_index(1)
+        self.assertTrue(dialog.joinPanel.isHidden())
+        self.assertFalse(dialog.createPanel.isHidden())
+        self.assertFalse(dialog.createButton.isHidden())
+        self.assertTrue(dialog.connectButton.isHidden())
+        self.assertEqual(dialog._address_mode(), AddressMode.SHARED)
+        self.assertEqual(self.enabled(dialog), [False, False, True])
+
+    def test_infrastructure_picks_between_auto_and_manual_and_starts_on_auto(self):
+        dialog = self.dialog()
+        self.assertEqual(dialog._address_mode(), AddressMode.AUTO)
+        self.assertEqual(self.enabled(dialog), [True, True, False])
+        self.assertTrue(dialog.manualPanel.isHidden())
+
+    def test_what_was_picked_for_infrastructure_is_there_again_after_an_access_point(self):
+        dialog = self.dialog()
+        dialog._address_selector.set_current_index(1)
+        self.assertFalse(dialog.manualPanel.isHidden())
+        dialog._mode_selector.set_current_index(1)
+        self.assertEqual(dialog._address_mode(), AddressMode.SHARED)
+        self.assertTrue(dialog.manualPanel.isHidden())
+        dialog._mode_selector.set_current_index(0)
+        self.assertEqual(dialog._address_mode(), AddressMode.MANUAL)
+        self.assertFalse(dialog.manualPanel.isHidden())
+
+    def test_a_manual_address_has_to_be_complete_and_right_before_connecting(self):
+        dialog = self.dialog()
+        dialog.networkNameEdit.setText('Open')
+        self.assertTrue(dialog.connectButton.isEnabled())
+        dialog._address_selector.set_current_index(1)
+        self.assertFalse(dialog.connectButton.isEnabled())
+        dialog.ipAddressEdit.setText('192.168.1.50')
+        dialog.netmaskEdit.setText('255.255.0')
+        dialog.gatewayEdit.setText('192.168.1.1')
+        self.assertFalse(dialog.connectButton.isEnabled())
+        self.assertIn('netmask', dialog.manualHintLabel.text())
+        dialog.netmaskEdit.setText('255.255.255.0')
+        self.assertTrue(dialog.connectButton.isEnabled())
+        self.assertTrue(dialog.manualHintLabel.isHidden())
+
+    def test_a_manual_address_is_not_possible_yet_and_nothing_is_joined(self):
+        dialog = self.dialog()
+        dialog.networkNameEdit.setText('Open')
+        dialog._address_selector.set_current_index(1)
+        for edit, text in ((dialog.ipAddressEdit, '192.168.1.50'), (dialog.netmaskEdit, '255.255.255.0'),
+                           (dialog.gatewayEdit, '192.168.1.1')):
+            edit.setText(text)
+        dialog.connectButton.click()
+        self.assertIn('cannot take an address', dialog.statusHintLabel.text())
+        self.assertFalse(dialog._joining)
+
+    def test_auto_still_connects(self):
+        dialog = self.dialog()
+        dialog.scanButton.click()
+        self.assertTrue(wait_for(lambda: dialog.scanButton.isEnabled()))
+        next(b for b in dialog.findChildren(QPushButton) if b.text().startswith('QuatroGansos')).click()
+        dialog.passwordEdit.setText(FakeWifi.PASSWORD)
+        dialog.connectButton.click()
+        self.assertTrue(wait_for(lambda: 'joined' in dialog.statusHintLabel.text()))
+
+    def test_the_new_settings_follow_the_usb_link(self):
+        dialog = self.dialog()
+        dialog.set_link('radio://0/80/2M')
+        for widget in (dialog.networkSettingsPanel, dialog.actionPanel, dialog._mode_selector, dialog.joinPanel):
+            self.assertFalse(widget.isEnabled())
+        dialog.set_link('usb://0')
+        for widget in (dialog.networkSettingsPanel, dialog.actionPanel, dialog._mode_selector, dialog.joinPanel):
+            self.assertTrue(widget.isEnabled())
 
 
 if __name__ == '__main__':

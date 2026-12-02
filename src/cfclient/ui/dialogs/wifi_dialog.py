@@ -29,6 +29,7 @@
 The WiFi camera dialog is used to connect to and control WiFi cameras.
 """
 
+import ipaddress
 import logging
 import os
 import threading
@@ -46,7 +47,7 @@ from cfclient.ui.widgets.segmented_control import Segment, SegmentedControl
 from cfclient.utils import radio_wifi_channels as channels
 from cfclient.utils.camera_deck import CameraDeckError
 from cfclient.utils.camera_wifi import CameraWifi, security_name
-from cfclient.utils.wifi_mode import WifiMode
+from cfclient.utils.wifi_mode import AddressMode, WifiMode
 
 __author__ = 'Bitcraze AB'
 __all__ = ['WifiCameraDialog']
@@ -93,20 +94,74 @@ SETUP_CREATED_HINT = ('The network "%s" is created. Connect this computer to it 
                       'operating system, and connect to the Crazyflie over radio again.')
 SETUP_FAILED_HINT = 'The Wifi settings could not be set up: %s'
 
-# The ways the camera deck can be connected, in the order they are shown. The second
-# description line is shown in bold, as the thing the user has to take care of.
-MODES = [WifiMode.JOIN, WifiMode.CREATE, WifiMode.BOTH]
-MODE_NAMES = ['Join a network', 'Create a network', 'Both']
+# The Wifi modes of the camera deck, in the order they are shown. Infrastructure is joining a network that is there
+# (the deck is a station), access point is the deck making its own network. The second description line is shown in
+# bold, as the thing the user has to take care of. The credentials in the Wifi settings are the ones of the network
+# that is joined, or of the one that is made.
+MODES = [WifiMode.JOIN, WifiMode.CREATE]
+MODE_NAMES = ['Infrastructure', 'Access point']
 # Shown on the segments, which are rich text
-MODE_LABELS = ['Join a network<br>(Recommended)', 'Create a network', 'Both']
+MODE_LABELS = ['Infrastructure<br>(Recommended)', 'Access point']
 MODE_DESCRIPTIONS = [
     ('The Wifi Camera deck joins an existing Wifi network, such as a router.',
      'This computer must be on the same network.'),
     ('The Wifi Camera deck creates its own Wifi network, useful where there is no router.',
      'This computer must join the deck\'s network, and loses its other Wifi connection.'),
-    ('The Wifi Camera deck joins an existing network and also creates its own.',
-     'Not tested on the camera deck yet.'),
 ]
+
+# How the deck gets its address, in the order they are shown: the ones of infrastructure first and the one of the
+# access point last, like the Wifi modes. A network that is made needs a server that gives out the
+# addresses, which the deck is, and a network that is joined has one already, or the address is set by hand.
+ADDRESS_MODES = [AddressMode.AUTO, AddressMode.MANUAL, AddressMode.SHARED]
+ADDRESS_LABELS = ['Auto<br>(DHCP client)', 'Manual', 'Shared<br>(DHCP server)']
+ADDRESS_DESCRIPTIONS = {
+    AddressMode.SHARED: 'The camera deck gives an address to each device that joins its network (DHCP server).',
+    AddressMode.AUTO: 'The camera deck gets its address from the network, normally from the router (DHCP client).',
+    AddressMode.MANUAL: 'You set the address of the camera deck. It has to be free on the network and fit its '
+                        'subnet.',
+}
+# Which address modes each Wifi mode can have, the first is the one it starts with
+ADDRESS_MODES_OF = {
+    WifiMode.JOIN: (AddressMode.AUTO, AddressMode.MANUAL),
+    WifiMode.CREATE: (AddressMode.SHARED,),
+}
+ADDRESS_DISABLED_TIPS = {
+    WifiMode.JOIN: 'Only for an access point, a network that is joined has its own server for addresses',
+    WifiMode.CREATE: 'The camera deck is the server for addresses on its own network',
+}
+MANUAL_NOT_AVAILABLE_HINT = 'The camera deck cannot take an address from you yet, this needs a newer firmware.'
+
+
+def manual_address_problem(address, netmask, gateway):
+    """What is wrong with an address, netmask and gateway that were typed, None when they fit. Nothing is said for
+    what has not been typed yet."""
+    try:
+        if address:
+            ipaddress.IPv4Address(address)
+    except ValueError:
+        return 'The IPv4 address is not an address like 192.168.1.50.'
+    try:
+        if netmask:
+            mask = ipaddress.IPv4Address(netmask)
+            bits = int(mask)
+            # A netmask is ones and then zeros
+            if bits == 0 or (bits | (bits - 1)) != 0xFFFFFFFF:
+                raise ValueError
+    except ValueError:
+        return 'The netmask is not a mask like 255.255.255.0.'
+    try:
+        if gateway:
+            ipaddress.IPv4Address(gateway)
+    except ValueError:
+        return 'The gateway is not an address like 192.168.1.1.'
+    if address and netmask and gateway:
+        network = ipaddress.IPv4Network('%s/%s' % (address, netmask), strict=False)
+        if ipaddress.IPv4Address(gateway) not in network:
+            return 'The gateway is not on the same network as the IP address.'
+        if ipaddress.IPv4Address(address) in (network.network_address, network.broadcast_address):
+            return 'The IP address is the address of the whole network, pick another.'
+    return None
+
 
 # The Wifi channels to choose from for the deck's own network, from the region of the deck, see
 # radio_wifi_channels.py. Channel 6 is the SDK's default.
@@ -221,7 +276,7 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
         self._apply_banner_style()
 
         # Text uses the client's default font size, only the key labels are bold
-        for label in (self.modeHeadingLabel, self.statusLabel):
+        for label in (self.statusLabel,):
             font = label.font()
             font.setBold(True)
             label.setFont(font)
@@ -232,6 +287,17 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
         self.modeSelectorLayout.addWidget(self._mode_selector)
         self._mode_selector.currentIndexChanged.connect(self._on_mode_changed)
         self.modeSelectorLayout.addStretch()
+
+        self._address_selector = SegmentedControl()
+        self._address_selector.set_segments([Segment(label) for label in ADDRESS_LABELS], current=0)
+        self.addressSelectorLayout.addWidget(self._address_selector)
+        self._address_selector.currentIndexChanged.connect(self._on_address_changed)
+        self.addressSelectorLayout.addStretch()
+        for edit in (self.ipAddressEdit, self.netmaskEdit, self.gatewayEdit):
+            edit.textChanged.connect(self._update_manual_hint)
+            edit.textChanged.connect(self._update_connect_button)
+        # What was picked for a network that is joined, to go back to when the mode is changed back
+        self._joined_address_mode = AddressMode.AUTO
 
         for channel in CHANNELS:
             self.createChannelCombo.addItem(str(channel), channel)
@@ -324,7 +390,8 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
             self._clear_passwords()
             self.statusHintLabel.setText('')
         # The status stays readable, the rest needs USB
-        for widget in (self._mode_selector, self.joinPanel, self.createPanel):
+        for widget in (self._mode_selector, self.joinPanel, self.createPanel, self.networkSettingsPanel,
+                       self.actionPanel):
             widget.setEnabled(usb)
         self.statusHintLabel.setVisible(bool(self.statusHintLabel.text()))
         self._fit_size()
@@ -369,15 +436,62 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
         self.setMinimumWidth(width)
         self._on_mode_changed(current)
 
+    def _wifi_mode(self):
+        return MODES[self._mode_selector.current_index()]
+
+    def _address_mode(self):
+        return ADDRESS_MODES[self._address_selector.current_index()]
+
     def _on_mode_changed(self, mode):
         # TODO: apply the mode through the camera lib
-        logger.info('Connection mode [%s]', MODE_NAMES[mode])
+        logger.info('Wifi mode [%s]', MODE_NAMES[mode])
         description, emphasis = MODE_DESCRIPTIONS[mode]
         self.modeDescriptionLabel.setText('<p>%s</p><p><b>%s</b></p>' % (description, emphasis))
         wifi_mode = MODES[mode]
-        self.joinPanel.setVisible(wifi_mode in (WifiMode.JOIN, WifiMode.BOTH))
-        self.createPanel.setVisible(wifi_mode in (WifiMode.CREATE, WifiMode.BOTH))
+        self.joinPanel.setVisible(wifi_mode == WifiMode.JOIN)
+        self.createPanel.setVisible(wifi_mode == WifiMode.CREATE)
+        self.connectButton.setVisible(wifi_mode == WifiMode.JOIN)
+        self.createButton.setVisible(wifi_mode == WifiMode.CREATE)
+        self._update_address_modes()
+
+    def _update_address_modes(self):
+        """The network settings that the Wifi mode can have: the others are off, and one that cannot be had is left"""
+        wifi_mode = self._wifi_mode()
+        allowed = ADDRESS_MODES_OF[wifi_mode]
+        for index, address_mode in enumerate(ADDRESS_MODES):
+            self._address_selector.set_segment_enabled(index, address_mode in allowed,
+                                                       ADDRESS_DISABLED_TIPS[wifi_mode])
+        if self._address_mode() not in allowed:
+            wanted = self._joined_address_mode if self._joined_address_mode in allowed else allowed[0]
+            self._address_selector.set_current_index(ADDRESS_MODES.index(wanted), emit=False)
+        self._on_address_changed(self._address_selector.current_index())
+
+    def _on_address_changed(self, index):
+        address_mode = ADDRESS_MODES[index]
+        # TODO: apply the network settings through the camera lib
+        logger.info('Address mode [%s]', address_mode.name)
+        if address_mode != AddressMode.SHARED:
+            self._joined_address_mode = address_mode
+        self.addressDescriptionLabel.setText(ADDRESS_DESCRIPTIONS[address_mode])
+        self.manualPanel.setVisible(address_mode == AddressMode.MANUAL)
+        self._update_manual_hint()
+        self._update_connect_button()
         self._fit_size()
+
+    def _manual_address_ready(self):
+        """Whether the address that was typed can be used, which it can when it is not set by hand"""
+        if self._address_mode() != AddressMode.MANUAL:
+            return True
+        address, netmask, gateway = (edit.text().strip() for edit in
+                                     (self.ipAddressEdit, self.netmaskEdit, self.gatewayEdit))
+        return bool(address and netmask and gateway) and manual_address_problem(address, netmask, gateway) is None
+
+    def _update_manual_hint(self, *_):
+        problem = None
+        if self._address_mode() == AddressMode.MANUAL:
+            problem = manual_address_problem(*(edit.text().strip() for edit in
+                                               (self.ipAddressEdit, self.netmaskEdit, self.gatewayEdit)))
+        self._set_label(self.manualHintLabel, problem or '')
 
     def _on_create_clicked(self):
         # TODO: create the network through cf.wifi, when the firmware can
@@ -432,6 +546,12 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
         name = self.networkNameEdit.text()
         password = self.passwordEdit.text()
         if self._joining or not name:
+            return
+        if self._address_mode() == AddressMode.MANUAL:
+            # TODO: send the address, netmask and gateway through cf.wifi, when the firmware can
+            logger.info('Connect clicked with a manual address, not possible yet')
+            self._clear_passwords()
+            self._set_hint(MANUAL_NOT_AVAILABLE_HINT)
             return
         # Never log the password
         logger.info('Connect clicked for network [%s]', name)
@@ -577,7 +697,8 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
         password = self.passwordEdit.text()
         secured = self._selected_network[2] not in (None, SECURITY_OPEN)
         password_ok = (not password and not secured) or PASSWORD_MIN_LENGTH <= len(password) <= PASSWORD_MAX_LENGTH
-        self.connectButton.setEnabled(bool(self.networkNameEdit.text()) and password_ok and not self._joining)
+        self.connectButton.setEnabled(bool(self.networkNameEdit.text()) and password_ok and not self._joining
+                                      and self._manual_address_ready())
 
     def set_status(self, text, connected=False):
         self.statusLabel.setText(text)

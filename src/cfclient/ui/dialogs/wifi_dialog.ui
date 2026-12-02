@@ -26,28 +26,30 @@
     </widget>
    </item>
    <item>
-    <widget class="QLabel" name="modeHeadingLabel">
-     <property name="text"><string>Connection mode</string></property>
-    </widget>
-   </item>
-   <item>
-    <layout class="QHBoxLayout" name="modeSelectorLayout"/>
-   </item>
-   <item>
-    <widget class="QLabel" name="modeDescriptionLabel">
-     <property name="wordWrap"><bool>true</bool></property>
-    </widget>
-   </item>
-
-   <item>
-    <widget class="QGroupBox" name="joinPanel">
-     <property name="title"><string>Connect Wifi Camera Deck to Network</string></property>
-     <layout class="QVBoxLayout" name="joinLayout">
+    <widget class="QGroupBox" name="wifiSettingsPanel">
+     <property name="title"><string>Wifi settings</string></property>
+     <layout class="QVBoxLayout" name="wifiSettingsLayout">
       <property name="spacing"><number>10</number></property>
       <property name="leftMargin"><number>10</number></property>
       <property name="topMargin"><number>10</number></property>
       <property name="rightMargin"><number>10</number></property>
       <property name="bottomMargin"><number>10</number></property>
+      <item>
+       <layout class="QHBoxLayout" name="modeSelectorLayout"/>
+      </item>
+      <item>
+       <widget class="QLabel" name="modeDescriptionLabel">
+        <property name="wordWrap"><bool>true</bool></property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QWidget" name="joinPanel">
+        <layout class="QVBoxLayout" name="joinLayout">
+         <property name="spacing"><number>10</number></property>
+         <property name="leftMargin"><number>0</number></property>
+         <property name="topMargin"><number>0</number></property>
+         <property name="rightMargin"><number>0</number></property>
+         <property name="bottomMargin"><number>0</number></property>
       <item>
        <layout class="QHBoxLayout" name="scanRow">
         <item>
@@ -112,43 +114,27 @@
       </item>
       <item>
        <widget class="QLabel" name="joinSecurityHintLabel">
+        <property name="visible"><bool>false</bool></property>
         <property name="wordWrap"><bool>true</bool></property>
        </widget>
       </item>
       <item>
        <widget class="QLabel" name="joinChannelHintLabel">
+        <property name="visible"><bool>false</bool></property>
         <property name="wordWrap"><bool>true</bool></property>
        </widget>
       </item>
-      <item>
-       <layout class="QHBoxLayout" name="connectRow">
-        <item>
-         <spacer name="connectRowSpacer">
-          <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
-          <property name="sizeHint" stdset="0"><size><width>40</width><height>20</height></size></property>
-         </spacer>
-        </item>
-        <item>
-         <widget class="QPushButton" name="connectButton">
-          <property name="enabled"><bool>false</bool></property>
-          <property name="text"><string>Connect</string></property>
-         </widget>
-        </item>
-       </layout>
+        </layout>
+       </widget>
       </item>
-     </layout>
-    </widget>
-   </item>
-
-   <item>
-    <widget class="QGroupBox" name="createPanel">
-     <property name="title"><string>Create Wifi Network on Camera Deck</string></property>
-     <layout class="QVBoxLayout" name="createLayout">
-      <property name="spacing"><number>10</number></property>
-      <property name="leftMargin"><number>10</number></property>
-      <property name="topMargin"><number>10</number></property>
-      <property name="rightMargin"><number>10</number></property>
-      <property name="bottomMargin"><number>10</number></property>
+      <item>
+       <widget class="QWidget" name="createPanel">
+        <layout class="QVBoxLayout" name="createLayout">
+         <property name="spacing"><number>10</number></property>
+         <property name="leftMargin"><number>0</number></property>
+         <property name="topMargin"><number>0</number></property>
+         <property name="rightMargin"><number>0</number></property>
+         <property name="bottomMargin"><number>0</number></property>
       <item>
        <layout class="QGridLayout" name="createGrid">
         <item row="0" column="0">
@@ -221,21 +207,108 @@
         <property name="text"><string>Keep connected devices from reaching each other</string></property>
        </widget>
       </item>
+        </layout>
+       </widget>
+      </item>
+     </layout>
+    </widget>
+   </item>
+
+   <item>
+    <widget class="QGroupBox" name="networkSettingsPanel">
+     <property name="title"><string>Network settings (IPv4)</string></property>
+     <layout class="QVBoxLayout" name="networkSettingsLayout">
+      <property name="spacing"><number>10</number></property>
+      <property name="leftMargin"><number>10</number></property>
+      <property name="topMargin"><number>10</number></property>
+      <property name="rightMargin"><number>10</number></property>
+      <property name="bottomMargin"><number>10</number></property>
       <item>
-       <layout class="QHBoxLayout" name="createRow">
-        <item>
-         <spacer name="createRowSpacer">
-          <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
-          <property name="sizeHint" stdset="0"><size><width>40</width><height>20</height></size></property>
-         </spacer>
-        </item>
-        <item>
-         <widget class="QPushButton" name="createButton">
-          <property name="enabled"><bool>false</bool></property>
-          <property name="text"><string>Create Network</string></property>
-         </widget>
-        </item>
-       </layout>
+       <layout class="QHBoxLayout" name="addressSelectorLayout"/>
+      </item>
+      <item>
+       <widget class="QLabel" name="addressDescriptionLabel">
+        <property name="wordWrap"><bool>true</bool></property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QWidget" name="manualPanel">
+        <layout class="QVBoxLayout" name="manualLayout">
+         <property name="spacing"><number>10</number></property>
+         <property name="leftMargin"><number>0</number></property>
+         <property name="topMargin"><number>0</number></property>
+         <property name="rightMargin"><number>0</number></property>
+         <property name="bottomMargin"><number>0</number></property>
+         <item>
+          <layout class="QGridLayout" name="manualGrid">
+           <item row="0" column="0">
+            <widget class="QLabel" name="ipAddressLabel">
+             <property name="text"><string>IPv4 address</string></property>
+            </widget>
+           </item>
+           <item row="0" column="1">
+            <widget class="QLineEdit" name="ipAddressEdit">
+             <property name="placeholderText"><string>192.168.1.50</string></property>
+            </widget>
+           </item>
+           <item row="1" column="0">
+            <widget class="QLabel" name="netmaskLabel">
+             <property name="text"><string>Netmask</string></property>
+            </widget>
+           </item>
+           <item row="1" column="1">
+            <widget class="QLineEdit" name="netmaskEdit">
+             <property name="placeholderText"><string>255.255.255.0</string></property>
+            </widget>
+           </item>
+           <item row="2" column="0">
+            <widget class="QLabel" name="gatewayLabel">
+             <property name="text"><string>Gateway</string></property>
+            </widget>
+           </item>
+           <item row="2" column="1">
+            <widget class="QLineEdit" name="gatewayEdit">
+             <property name="placeholderText"><string>192.168.1.1</string></property>
+            </widget>
+           </item>
+          </layout>
+         </item>
+         <item>
+          <widget class="QLabel" name="manualHintLabel">
+           <property name="wordWrap"><bool>true</bool></property>
+          </widget>
+         </item>
+        </layout>
+       </widget>
+      </item>
+     </layout>
+    </widget>
+   </item>
+
+   <item>
+    <widget class="QWidget" name="actionPanel">
+     <layout class="QHBoxLayout" name="actionRow">
+      <property name="leftMargin"><number>0</number></property>
+      <property name="topMargin"><number>0</number></property>
+      <property name="rightMargin"><number>0</number></property>
+      <property name="bottomMargin"><number>0</number></property>
+      <item>
+       <spacer name="actionRowSpacer">
+        <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
+        <property name="sizeHint" stdset="0"><size><width>40</width><height>20</height></size></property>
+       </spacer>
+      </item>
+      <item>
+       <widget class="QPushButton" name="connectButton">
+        <property name="enabled"><bool>false</bool></property>
+        <property name="text"><string>Connect</string></property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QPushButton" name="createButton">
+        <property name="enabled"><bool>false</bool></property>
+        <property name="text"><string>Create Network</string></property>
+       </widget>
       </item>
      </layout>
     </widget>

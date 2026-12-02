@@ -85,8 +85,8 @@ class MovWriterTest(unittest.TestCase):
     def tearDown(self):
         self.dir.cleanup()
 
-    def write(self, times, rotated=False, width=64, height=48):
-        writer = MjpegMovWriter(self.path, width, height, rotated)
+    def write(self, times, width=64, height=48):
+        writer = MjpegMovWriter(self.path, width, height)
         frames = [jpeg(100 + n, n) for n in range(len(times))]        # odd and even sizes
         for frame, moment in zip(frames, times):
             writer.add_frame(frame, moment)
@@ -121,17 +121,6 @@ class MovWriterTest(unittest.TestCase):
     def test_a_single_frame_lasts_a_tenth_of_a_second(self):
         self.write([3.0])
         self.assertEqual(read_mov(self.path)['durations'], [TIME_SCALE // 10])
-
-    def test_rotation_is_a_flag_and_the_frames_are_not_changed(self):
-        frames = self.write([0.0, 0.04], rotated=False, width=1280, height=720)
-        self.assertEqual(read_mov(self.path)['matrix'], IDENTITY)
-        frames_rotated = self.write([0.0, 0.04], rotated=True, width=1280, height=720)
-        mov = read_mov(self.path)
-        self.assertEqual(mov['frames'], frames_rotated)
-        self.assertEqual(frames, frames_rotated)
-        # half a turn: minus one on the diagonal, and moved back into the picture
-        self.assertEqual(mov['matrix'], (0xFFFF0000, 0, 0, 0, 0xFFFF0000, 0, 1280 << 16, 720 << 16, 0x40000000))
-        self.assertEqual(mov['track_size'], (1280, 720))
 
     def test_the_atoms_add_up_to_the_file(self):
         self.write([0.0, 0.04, 0.08])
@@ -194,13 +183,6 @@ class RecorderTest(unittest.TestCase):
         seconds = [float(row[1]) for row in rows[1:]]
         self.assertEqual(seconds, sorted(seconds))
         self.assertEqual([int(row[3]) for row in rows[1:3]], [307, 308])
-
-    def test_rotated_is_a_flag_of_the_file(self):
-        recorder = CameraRecorder(self.path, rotated=True)
-        recorder.add(jpeg(300), (64, 48))
-        recorder.stop()
-        self.assertEqual(read_mov(self.path)['frames'], [jpeg(300)])
-        self.assertEqual(read_mov(self.path)['matrix'][0], 0xFFFF0000)
 
     def test_nothing_recorded_leaves_no_file(self):
         result = CameraRecorder(self.path).stop()
