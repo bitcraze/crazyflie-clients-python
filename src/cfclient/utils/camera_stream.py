@@ -54,11 +54,11 @@ logger = logging.getLogger(__name__)
 STREAM_PORT = 5005
 HEADER = struct.Struct('<III')
 PACKET_PAYLOAD = 1400
-# A frame is at most 250 kB in the firmware, so this many packets
-MAX_PACKETS_PER_FRAME = 250 * 1024 // PACKET_PAYLOAD + 2
+# A frame is at most 1 MB in the firmware, so this many packets
+MAX_PACKETS_PER_FRAME = 1024 * 1024 // PACKET_PAYLOAD + 2
 # Frames that are still not complete when this many newer ones have started are given up
 KEEP_INCOMPLETE = 4
-# A frame is at most 250 kB and the packets of a frame come in a burst, so the buffer has to hold some frames
+# A frame is at most 1 MB and the packets of a frame come in a burst, so the buffer has to hold some frames
 RECEIVE_BUFFER = 4 * 1024 * 1024
 # Register again after this long without anything from the deck, which also gets it going again after a restart
 REGISTER_AFTER_SILENCE = 2.0

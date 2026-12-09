@@ -8,13 +8,9 @@ import unittest
 from cflib.crazyflie.apiservice import ValueType
 
 from cfclient.utils import camera_deck
-from cfclient.utils.camera_deck import (DEFAULT_FRAMING, CameraDeckError, CameraFraming, check_framing, crop_steps,
-                                        output_size, valid_scales)
+from cfclient.utils.camera_deck import (DEFAULT_FRAMING, CameraDeckError, CameraFraming, LensShadingGains,
+                                        check_framing, crop_steps, output_size, valid_scales)
 from cfclient.utils.camera_deck_fake import ROW_US, FakeCameraEndpoint, _pack_framing, fake_deck
-
-# Mirror and flip are settings of the deck that cflib may not have yet, and then they are not available
-LIB_HAS_ORIENTATION = hasattr(fake_deck()._camera, 'mirror')
-NOT_IN_CFLIB = set() if LIB_HAS_ORIENTATION else {'mirror', 'flip'}
 
 
 class FramingTest(unittest.TestCase):
@@ -151,7 +147,7 @@ class SettingsTest(unittest.TestCase):
 
     def test_every_setting_is_read(self):
         values, unavailable, errors = fake_deck(FakeCameraEndpoint()).read_all()
-        self.assertEqual((unavailable, errors), (NOT_IN_CFLIB, {}))
+        self.assertEqual((unavailable, errors), (set(), {}))
         for name in ('anti_flicker', 'anti_flicker_force_min', 'max_frame_rate', 'frame_rate', 'exposure_time', 'gain',
                      'gain_digital', 'ae_target', 'ae_detect_range', 'ae_converge_range', 'ae_speed', 'ae_max_periods',
                      'ae_zones', 'ae_brightness'):
@@ -181,19 +177,9 @@ class OrientationTest(unittest.TestCase):
     def setUp(self):
         self.deck = fake_deck(FakeCameraEndpoint())
 
-    @unittest.skipIf(LIB_HAS_ORIENTATION, 'this cflib has mirror and flip')
-    def test_without_them_in_cflib_they_are_not_available(self):
-        values, unavailable, errors = self.deck.read_all()
-        self.assertTrue({'mirror', 'flip'} <= unavailable)
-        with self.assertRaises(CameraDeckError) as raised:
-            self.deck.set('mirror', True)
-        self.assertEqual(raised.exception.kind, 'unavailable')
-
-    @unittest.skipUnless(LIB_HAS_ORIENTATION, 'this cflib has no mirror and flip yet')
     def test_the_picture_is_upright_until_it_is_mirrored_or_flipped(self):
         self.assertEqual((self.deck.get('mirror'), self.deck.get('flip')), (False, False))
 
-    @unittest.skipUnless(LIB_HAS_ORIENTATION, 'this cflib has no mirror and flip yet')
     def test_mirror_and_flip_are_set_apart(self):
         self.assertEqual(self.deck.apply('mirror', True), True)
         self.assertEqual((self.deck.get('mirror'), self.deck.get('flip')), (True, False))
@@ -273,9 +259,33 @@ class AutoExposureTest(unittest.TestCase):
         without = ['camera.gain_analog', 'camera.gain_digital', 'camera.auto_exposure_target',
                    'camera.auto_exposure_zone_weights', 'camera.auto_exposure_brightness']
         values, unavailable, errors = fake_deck(FakeCameraEndpoint(without=without)).read_all()
-        self.assertEqual(unavailable, {'gain', 'gain_digital', 'ae_target', 'ae_zones', 'ae_brightness'} | NOT_IN_CFLIB)
+        self.assertEqual(unavailable, {'gain', 'gain_digital', 'ae_target', 'ae_zones', 'ae_brightness'})
         self.assertEqual(errors, {})
         self.assertIn('ae_speed', values)
+
+
+class PictureTest(unittest.TestCase):
+    def setUp(self):
+        self.endpoint = FakeCameraEndpoint()
+        self.deck = fake_deck(self.endpoint)
+
+    def test_the_saturation_is_a_multiplier_of_128_steps(self):
+        self.assertEqual(self.deck.apply('saturation', 1.5), 1.5)
+        self.assertEqual(self.endpoint._state['camera.saturation'], 192)
+        self.deck.set('saturation', 9.0)
+        self.assertEqual(self.endpoint._state['camera.saturation'], 255)
+
+    def test_the_tables_go_to_the_deck_and_back(self):
+        matrix = ((77, 150, 29), (-43, -85, 128), (128, -107, -21))
+        curve = tuple(range(0, 150, 10))
+        gains = LensShadingGains((1, 2, 3, 4), (5, 6, 7, 8), (9, 10, 11, 12), (13, 14, 15, 127))
+        for name, value in (('color_matrix', matrix), ('gamma', curve), ('lens_shading_gains', gains)):
+            self.assertEqual(self.deck.apply(name, value), value, name)
+
+    def test_the_scene_color_is_only_read(self):
+        self.assertEqual(tuple(self.deck.get('awb_scene_color')), (96, 128, 80))
+        with self.assertRaises(CameraDeckError):
+            self.deck.set('awb_scene_color', (1, 2, 3))
 
 
 class CameraDeckTest(unittest.TestCase):
@@ -285,7 +295,7 @@ class CameraDeckTest(unittest.TestCase):
 
     def test_read_all(self):
         values, unavailable, errors = self.deck.read_all()
-        self.assertEqual(unavailable, NOT_IN_CFLIB)
+        self.assertEqual(unavailable, set())
         self.assertEqual(errors, {})
         self.assertEqual(values['color_mode'], 'color')
         self.assertEqual(values['framing'], DEFAULT_FRAMING)
@@ -294,9 +304,9 @@ class CameraDeckTest(unittest.TestCase):
         self.assertAlmostEqual(values['exposure_time'], 10000, delta=ROW_US)
 
     def test_missing_paths_are_unavailable(self):
-        deck = fake_deck(FakeCameraEndpoint(without=('camera.red_gain', 'camera.color')))
+        deck = fake_deck(FakeCameraEndpoint(without=('camera.white_balance_red_gain', 'camera.color')))
         values, unavailable, errors = deck.read_all()
-        self.assertEqual(unavailable, {'wb_gain_red', 'color_mode'} | NOT_IN_CFLIB)
+        self.assertEqual(unavailable, {'wb_gain_red', 'color_mode'})
         self.assertNotIn('wb_gain_red', values)
         self.assertEqual(errors, {})
 
@@ -349,7 +359,7 @@ class CameraDeckTest(unittest.TestCase):
 
     def test_unknown_setting(self):
         with self.assertRaises(CameraDeckError) as raised:
-            self.deck.get('sharpness')
+            self.deck.get('brightness')
         self.assertEqual(raised.exception.kind, 'unavailable')
 
 

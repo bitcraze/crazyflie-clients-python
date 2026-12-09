@@ -29,7 +29,8 @@ The settings of the WiFi camera deck, grouped in an accordion. Every change is
 reported through settingChanged(name, value), which is where the camera lib
 should be hooked up.
 
-All ranges and options below are placeholders until the lib defines them.
+The color matrix, the gamma curve and the lens shading gains are not in it, they are tables of numbers for tuning,
+which a settings file can carry (see camera_settings_file.py).
 """
 
 import math
@@ -42,11 +43,14 @@ from cfclient.ui.widgets.accordion import Accordion
 from cfclient.ui.widgets.info_label import InfoLabel
 from cfclient.ui.widgets.segmented_control import Segment, SegmentedControl
 from cfclient.utils.camera_deck import (AE_DEFAULTS, AE_PERIODS_MAX, AE_PERIODS_MIN, AE_RANGE_MAX, AE_SPEED_MAX,
-                                        AE_TARGET_MAX, AE_ZONE_COUNT, AE_ZONE_WEIGHT_MAX, CROP_HEIGHT_STEP,
+                                        AE_TARGET_MAX, AE_ZONE_COUNT, AE_ZONE_WEIGHT_MAX, AWB_FINE_SPEED_MAX,
+                                        AWB_MAX_BRIGHTNESS_MAX, AWB_MIN_BRIGHTNESS_MAX, AWB_SPEED_MAX,
+                                        AWB_TOLERANCE_MAX, CROP_HEIGHT_STEP,
                                         CROP_POSITION_STEP, CROP_WIDTH_STEP, DEFAULT_FRAMING, EXPOSURE_MAX_US,
                                         EXPOSURE_MIN_US, GAIN_ANALOG_MAX, GAIN_ANALOG_MIN, GAIN_ANALOG_UNIT,
-                                        GAIN_DIGITAL_VALUES, GAIN_MAX, VIEW_HEIGHT, VIEW_WIDTH, crop_steps,
-                                        valid_scales)
+                                        GAIN_DIGITAL_VALUES, GAIN_MAX, NOISE_REDUCTION_STRENGTH_MAX,
+                                        PICTURE_DEFAULTS, SATURATION_MAX, SHARPNESS_MAX, VIEW_HEIGHT,
+                                        VIEW_WIDTH, crop_steps, valid_scales)
 from cfclient.utils.crop_selection import crop_to_selection, min_crop, selection_to_crop
 
 __author__ = 'Bitcraze AB'
@@ -75,9 +79,6 @@ DEFAULT_EXPOSURE_US = 10000
 FRAME_RATE_LIMITS = [None, 30, 15, 10, 5]
 # The gain of red and blue, in hundredths, as far as the deck can go
 WB_GAIN_RANGE = (50, int(GAIN_MAX * 100))
-# What the deck has so far, see camera_api.c of the firmware. The controls for the others are greyed out until it does,
-# take the name out when a setting has been added to the firmware and the client.
-UNAVAILABLE_SETTINGS = ('saturation', 'sharpness', 'lens_shading_correction')
 UNAVAILABLE_TOOLTIP = 'Not available in this firmware yet'
 MESSAGE_SECONDS = 8
 STORE_SAVE_TIP = ('Store the settings the deck has now in the Crazyflie, which sets them each time the deck comes up. '
@@ -263,6 +264,31 @@ INFO_GAIN_BLUE = _info(
     'Boosts or reduces blue relative to green.',
     ['Colors: raise it to cool down a yellowish picture.'],
     ['Only used with manual white balance.'])
+INFO_AWB_SCENE = _info(
+    'The average red, green and blue that auto white balance looks at, before the white balance gains.',
+    ['Nothing, it is only read.'],
+    ['It is measured also with manual white balance.'])
+INFO_AWB_SPEED = _info(
+    'How big steps auto white balance takes while red or blue is far from green. Higher is faster.',
+    ['Colors: fast follows a change of light quickly, and can make the colors jump.'],
+    ['Only used with auto white balance.'])
+INFO_AWB_FINE_SPEED = _info(
+    'How big steps auto white balance takes while red or blue is close to green. Higher is faster.',
+    ['Colors: how quickly it settles on the last bit.'],
+    ['Only used with auto white balance.'])
+INFO_AWB_TOLERANCE = _info(
+    'Auto white balance stops adjusting once red and blue are this close to green.',
+    ['Small: more exact colors, which can keep moving a little.',
+     'Large: steadier colors, which can keep a slight tint.'],
+    ['Only used with auto white balance.'])
+INFO_AWB_MIN_BRIGHTNESS = _info(
+    'Pixels darker than this do not count for white balance.',
+    ['Colors: leaves out dark areas, which are mostly noise.',
+     'Measured color: it is made from the same pixels.'])
+INFO_AWB_MAX_BRIGHTNESS = _info(
+    'Pixels brighter than this do not count for white balance.',
+    ['Colors: leaves out overexposed areas, which have lost their color.',
+     'Measured color: it is made from the same pixels.'])
 # S30
 INFO_SATURATION = _info(
     'Sets how vivid the colors are: 0% is gray, 100% is the normal strength and higher is more intense.',
@@ -271,18 +297,29 @@ INFO_SATURATION = _info(
      'Not used in grayscale.'])
 # S33
 INFO_SHARPNESS = _info(
-    'Makes edges look crisper by boosting the contrast along them.',
+    'Makes edges look crisper by boosting the contrast along them. 0 is no sharpening.',
     ['Detail: higher values help marker and tag detection. Lower values give a softer picture, which '
      'suits noisy, low-light scenes.',
      'Noise: higher values amplify it and draw bright or dark halos along edges.',
      'WiFi: sharper pictures compress worse, so the frames get larger, which matters on a weak connection.'])
+INFO_NOISE_REDUCTION = _info(
+    'Smooths away the grain of the picture.',
+    ['Detail: fine detail is smoothed too.',
+     'WiFi: a smoother picture compresses better, so the frames get smaller.'],
+    ['Off is the only way to leave the pixels unfiltered, a strength of 0 still smooths a little.'])
+INFO_NOISE_STRENGTH = _info(
+    'How much the noise reduction smooths.',
+    ['Detail and grain: higher gives less grain and less detail.'],
+    ['Only used with noise reduction on.'])
 # S36
 INFO_LENS_SHADING = _info(
     'Brightens the corners of the picture to cancel the darkening that the lens causes (vignetting).',
     ['Brightness: it becomes even across the frame.',
      'Noise: it becomes more visible in the corners.'],
     ['The correction has to be calibrated for each lens: a wrong calibration gives over-bright corners '
-     'or colored edges.'])
+     'or colored edges.',
+     'Nothing changes while the calibration is all zeros, which is what the deck starts with. It is not in '
+     'this panel, it can be set by importing a settings file.'])
 
 
 class ZoneGrid(QWidget):
@@ -466,7 +503,7 @@ class CameraSettingsPanel(QWidget):
         self._controls = {}       # setting name -> the control (a segmented control or a slider)
         self._rows = {}           # setting name -> the row, to grey it out
         self._refreshers = []     # redo the enabling of the rows of a section
-        self._unavailable = set(UNAVAILABLE_SETTINGS)
+        self._unavailable = set()
         self._set_framing = None
         self._select_button = None
         self._scales = {}         # setting name -> the factor from the value of the setting to the slider
@@ -546,9 +583,8 @@ class CameraSettingsPanel(QWidget):
             self._apply_crop(window)
 
     def set_unavailable(self, names):
-        """Grey out the settings the camera deck does not have, besides the ones the firmware has not got in
-        any version yet. The rest are available."""
-        self._unavailable = set(UNAVAILABLE_SETTINGS) | set(names)
+        """Grey out the settings the camera deck does not have. The rest are available."""
+        self._unavailable = set(names)
         for name, row in self._rows.items():
             if name in self._unavailable:
                 _mark_unavailable(row)
@@ -597,6 +633,8 @@ class CameraSettingsPanel(QWidget):
         elif name == 'ae_brightness':
             self._brightness = value
             self._update_brightness_text()
+        elif name == 'awb_scene_color':
+            self._scene_color_label.setText('R %d \u00b7 G %d \u00b7 B %d' % tuple(value))
         elif name == 'ae_zones':
             self._zone_grid.set_weights(value)
             self._refresh_tuning()
@@ -1080,16 +1118,21 @@ class CameraSettingsPanel(QWidget):
             self._rows['wb_gain_%s' % colour.lower()] = widget
             layout.addWidget(widget)
 
-        saturation, _ = self._slider('saturation', 'Color saturation', 0, 200, 100, lambda v: '%d%%' % v, scale=100,
-                                     info=INFO_SATURATION)
+        saturation, _ = self._slider('saturation', 'Color saturation', 0, int(SATURATION_MAX * 100), 100,
+                                     lambda v: '%d%%' % v, scale=100, info=INFO_SATURATION)
         self._rows['saturation'] = saturation
         layout.addWidget(saturation)
+
+        auto_tuning = self._add_white_balance_tuning(layout)
 
         def update():
             is_auto = auto.current_index() == 0
             for widget in gain_widgets:
                 _set_row_enabled(widget, not is_auto)
                 _set_row_tooltip(widget, 'White balance gains are set automatically' if is_auto else '')
+            for widget in auto_tuning:
+                _set_row_enabled(widget, is_auto)
+                _set_row_tooltip(widget, '' if is_auto else 'Only used with auto white balance')
             section.set_summary('Auto WB' if is_auto else 'Manual WB')
 
         def update_color_mode():
@@ -1103,6 +1146,34 @@ class CameraSettingsPanel(QWidget):
         self._refreshers.extend((update, update_color_mode))
         update_color_mode()
         update()
+
+    def _add_white_balance_tuning(self, layout):
+        """The rows that tune what auto white balance does, added to the layout of the Color section. Returns the
+        ones that are only used with auto white balance."""
+        layout.addWidget(_subheading('White balance tuning', 'What auto white balance looks at and how it adjusts'))
+        self._scene_color_label = QLabel()
+        head = QHBoxLayout()
+        head.addLayout(_label('Measured color', INFO_AWB_SCENE))
+        head.addStretch()
+        head.addWidget(self._scene_color_label)
+        scene_row = _wrap(head)
+        self._rows['awb_scene_color'] = scene_row
+        layout.addWidget(scene_row)
+
+        specs = (
+            ('awb_speed', 'Speed', AWB_SPEED_MAX, INFO_AWB_SPEED, 16),
+            ('awb_fine_speed', 'Fine speed', AWB_FINE_SPEED_MAX, INFO_AWB_FINE_SPEED, 1),
+            ('awb_tolerance', 'Tolerance', AWB_TOLERANCE_MAX, INFO_AWB_TOLERANCE, 1),
+            ('awb_min_brightness', 'Darkest counted', AWB_MIN_BRIGHTNESS_MAX, INFO_AWB_MIN_BRIGHTNESS, 4),
+            ('awb_max_brightness', 'Brightest counted', AWB_MAX_BRIGHTNESS_MAX, INFO_AWB_MAX_BRIGHTNESS, 16),
+        )
+        rows = {}
+        for name, text, high, info, page in specs:
+            row, _ = self._slider(name, text, 0, high, PICTURE_DEFAULTS[name], lambda v: '%d' % v, info=info,
+                                  page_step=page)
+            rows[name] = self._rows[name] = row
+            layout.addWidget(row)
+        return [rows[name] for name in ('awb_speed', 'awb_fine_speed', 'awb_tolerance')]
 
     def _saved_settings_bar(self):
         """The buttons of the saved settings in a row above the sections, with a line about what is stored"""
@@ -1164,25 +1235,39 @@ class CameraSettingsPanel(QWidget):
         section = self._accordion.add_section('Image Quality', '')
         layout = section.content_layout
 
-        sharpness, slider = self._slider('sharpness', 'Sharpness', -2, 2, 0, lambda v: '%+d' % v if v else '0',
-                                         info=INFO_SHARPNESS, page_step=1)
+        sharpness, slider = self._slider('sharpness', 'Sharpness', 0, SHARPNESS_MAX, PICTURE_DEFAULTS['sharpness'],
+                                         lambda v: '%d' % v, info=INFO_SHARPNESS, page_step=64)
         self._rows['sharpness'] = sharpness
         layout.addWidget(sharpness)
 
-        lens_shading = self._segmented('lens_shading_correction', ['Off', 'On'], [False, True])
+        noise_reduction = self._segmented('noise_reduction', ['Off', 'On'], [False, True])
+        noise_reduction_row = _inline_row('Noise reduction', noise_reduction, INFO_NOISE_REDUCTION)
+        self._rows['noise_reduction'] = noise_reduction_row
+        layout.addWidget(noise_reduction_row)
+
+        strength, _ = self._slider('noise_reduction_strength', 'Noise reduction strength', 0,
+                                   NOISE_REDUCTION_STRENGTH_MAX, PICTURE_DEFAULTS['noise_reduction_strength'],
+                                   lambda v: '%d' % v, info=INFO_NOISE_STRENGTH, page_step=4)
+        self._rows['noise_reduction_strength'] = strength
+        layout.addWidget(strength)
+
+        lens_shading = self._segmented('lens_shading', ['Off', 'On'], [False, True])
         lens_shading_row = _inline_row('Lens shading correction', lens_shading, INFO_LENS_SHADING)
-        self._rows['lens_shading_correction'] = lens_shading_row
+        self._rows['lens_shading'] = lens_shading_row
         layout.addWidget(lens_shading_row)
 
         def update(*_):
+            reducing = noise_reduction.current_index() == 1
+            _set_row_enabled(strength, reducing)
+            _set_row_tooltip(strength, '' if reducing else 'Only used with noise reduction on')
             parts = []
             if 'sharpness' not in self._unavailable:
                 parts.append('Sharpness %d' % slider.value())
-            if 'lens_shading_correction' not in self._unavailable:
-                parts.append('Lens shading %s' % _current_text(lens_shading))
+            if 'noise_reduction' not in self._unavailable:
+                parts.append('Noise reduction %s' % _current_text(noise_reduction).lower())
             section.set_summary(' · '.join(parts))
 
         slider.valueChanged.connect(update)
-        lens_shading.currentIndexChanged.connect(update)
+        noise_reduction.currentIndexChanged.connect(update)
         self._refreshers.append(update)
         update()

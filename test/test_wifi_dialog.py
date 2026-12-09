@@ -21,7 +21,7 @@ if not camera_wifi.WIFI_API_AVAILABLE:
 from cflib.crazyflie.wifi import WifiState  # noqa: E402
 
 from cfclient.ui.dialogs.wifi_dialog import WifiCameraDialog, manual_address_problem, networks_from_scan  # noqa: E402
-from cfclient.utils.camera_deck_fake import FakeCameraEndpoint, FakeWifi  # noqa: E402
+from cfclient.utils.camera_deck_fake import FakeWifi  # noqa: E402
 from cfclient.utils.camera_wifi import AccessPoint, CameraWifi  # noqa: E402
 from cfclient.utils.wifi_mode import AddressMode, WifiMode  # noqa: E402
 
@@ -59,13 +59,11 @@ class ScanButtonTest(unittest.TestCase):
         helper = MagicMock()
         helper.cf.link_uri = link
         helper.cf.is_connected.return_value = True
-        endpoint = FakeCameraEndpoint()
+        self.fake = FakeWifi(**wifi_arguments)
         if ssid is not None:
             # Before the dialog is made: it reads the status in a thread as soon as it has a link
-            endpoint._state['wifi.ssid'] = ssid
-        self.fake = FakeWifi(endpoint, **wifi_arguments)
-        self.endpoint = endpoint
-        wifi = CameraWifi(self.fake, endpoint)
+            self.fake.contracts.wifi.values['ssid'] = ssid
+        wifi = CameraWifi(self.fake, self.fake.contracts)
         dialog = WifiCameraDialog(helper, wifi_factory=lambda: wifi)
         dialog.set_link(link)
         return dialog
@@ -208,7 +206,8 @@ class JoinTest(unittest.TestCase):
         self.assertEqual(dialog.statusLabel.text(), 'Connected to QuatroGansos')
         self.assertFalse(dialog.disconnectButton.isHidden())
         self.assertTrue(dialog.scanButton.isEnabled())
-        self.assertEqual(self.fake.calls[-2:], [('set_credentials', 'QuatroGansos'), ('connect',)])
+        self.assertEqual(self.fake.calls[-1], ('connect',))
+        self.assertEqual(self.fake.contracts.wifi.values['ssid'], b'QuatroGansos')
 
     def test_an_open_network_is_joined_without_a_password(self):
         dialog = self.scanned()
@@ -273,17 +272,64 @@ class JoinTest(unittest.TestCase):
         self.assertEqual(self.fake.state(), WifiState.DISCONNECTED)
 
     def test_a_deck_that_is_already_on_a_network_shows_it(self):
-        helper_dialog = self.dialog(ssid=b'QuatroGansos', join_state=WifiState.GOT_IP)
+        helper_dialog = self.dialog(ssid=b'QuatroGansos', join_state=WifiState.CONNECTED, has_address=True)
         self.assertTrue(wait_for(lambda: helper_dialog.statusLabel.text() == 'Connected to QuatroGansos'))
         self.assertFalse(helper_dialog.disconnectButton.isHidden())
 
-    def test_creating_a_network_is_not_possible_yet(self):
+    def test_a_network_is_created_by_the_deck(self):
         dialog = self.dialog()
         dialog.createNameEdit.setText('MyDeck')
         dialog.createPasswordEdit.setText('longenough')
+        dialog.createChannelCombo.setCurrentIndex(dialog.createChannelCombo.findData(11))
         dialog._on_create_clicked()
-        self.assertIn('cannot create a network yet', dialog.statusHintLabel.text())
-        self.assertEqual(dialog.createPasswordEdit.text(), '')
+        self.assertEqual(dialog.createPasswordEdit.text(), '')          # not kept
+        self.assertTrue(wait_for(lambda: 'MyDeck" is created' in dialog.statusHintLabel.text()))
+        wifi, network = self.fake.contracts.wifi.values, self.fake.contracts.network.values
+        self.assertEqual((wifi['mode'], wifi['ssid'], wifi['ap_channel'], network['ipv4.mode']), (1, b'MyDeck', 11, 3))
+        self.assertEqual(dialog.statusLabel.text(), 'Network MyDeck is running')
+        self.assertEqual(self.fake.contracts.storage.names(), [])      # not remembered unless asked
+
+    def test_an_open_network_is_created_without_a_password(self):
+        dialog = self.dialog()
+        dialog.createNameEdit.setText('OpenDeck')
+        dialog.createSecurityCombo.setCurrentIndex(1)
+        dialog._on_create_clicked()
+        self.assertTrue(wait_for(lambda: 'is created' in dialog.statusHintLabel.text()))
+
+    def test_remembering_is_asked_for_and_the_network_can_be_forgotten(self):
+        dialog = self.dialog()
+        dialog.rememberCheck.setChecked(True)
+        dialog.networkNameEdit.setText('Guest')
+        dialog.connectButton.click()
+        self.assertTrue(wait_for(lambda: 'remembered in the Crazyflie' in dialog.statusHintLabel.text()))
+        self.assertEqual(self.fake.contracts.storage.names(), ['cfc.0_wifi'])
+        self.assertTrue(wait_for(lambda: not dialog.forgetButton.isHidden()))
+        self.assertIn('Guest', dialog.rememberedLabel.text())
+        dialog.forgetButton.click()
+        self.assertTrue(wait_for(lambda: 'forgotten' in dialog.statusHintLabel.text()))
+        self.assertTrue(wait_for(lambda: dialog.forgetButton.isHidden()))
+        self.assertEqual(self.fake.contracts.storage.names(), [])
+
+    def test_a_network_that_cannot_be_remembered_is_still_joined_and_says_so(self):
+        dialog = self.dialog()
+        self.fake.contracts.storage.online = False
+        dialog.rememberCheck.setChecked(True)
+        dialog.networkNameEdit.setText('Guest')
+        dialog.connectButton.click()
+        self.assertTrue(wait_for(lambda: 'could not be remembered' in dialog.statusHintLabel.text()))
+        self.assertEqual(dialog.statusLabel.text(), 'Connected to Guest')
+
+    def test_a_deck_that_keeps_trying_can_be_stopped(self):
+        dialog = self.dialog(ssid=b'QuatroGansos', join_state=WifiState.FAILED)
+        self.assertTrue(wait_for(lambda: dialog.statusLabel.text() == 'Not connected, trying again'))
+        self.assertFalse(dialog.disconnectButton.isHidden())
+
+    def test_over_radio_the_remembered_network_can_still_be_seen(self):
+        dialog = self.dialog(link='radio://0/80/2M')
+        from cfclient.utils.camera_wifi import station
+        CameraWifi(self.fake, self.fake.contracts).remember(station('Guest', ''))
+        dialog.set_link('radio://0/80/2M')
+        self.assertTrue(wait_for(lambda: not dialog.forgetButton.isHidden()))
 
 
 class ManualAddressProblemTest(unittest.TestCase):
@@ -307,6 +353,26 @@ class ManualAddressProblemTest(unittest.TestCase):
     def test_the_address_of_the_whole_network_is_not_one_to_use(self):
         self.assertIn('whole network', manual_address_problem('192.168.1.0', '255.255.255.0', '192.168.1.1'))
         self.assertIn('whole network', manual_address_problem('192.168.1.255', '255.255.255.0', '192.168.1.1'))
+
+
+class DeckRulesOfTheAddressTest(unittest.TestCase):
+    def test_the_gateway_and_the_dns_server_are_optional_but_checked_when_typed(self):
+        self.assertIsNone(manual_address_problem('192.168.1.50', '255.255.255.0', '', ''))
+        self.assertIn('DNS', manual_address_problem('192.168.1.50', '255.255.255.0', '', 'dns'))
+        self.assertIn('DNS', manual_address_problem('192.168.1.50', '255.255.255.0', '', '224.0.0.1'))
+
+    def test_the_deck_takes_a_prefix_of_at_most_30_bits(self):
+        self.assertIsNone(manual_address_problem('192.168.1.50', '255.255.255.252', ''))
+        for mask in ('255.255.255.254', '255.255.255.255'):
+            self.assertIn('netmask', manual_address_problem('192.168.1.50', mask, ''))
+
+    def test_an_address_of_a_device_is_unicast(self):
+        for address in ('127.0.0.1', '224.0.0.5', '240.0.0.1', '0.1.2.3'):
+            self.assertIn('pick another', manual_address_problem(address, '255.0.0.0', ''))
+
+    def test_the_gateway_is_another_host_of_the_network(self):
+        self.assertIn('same as', manual_address_problem('192.168.1.50', '255.255.255.0', '192.168.1.50'))
+        self.assertIn('whole network', manual_address_problem('192.168.1.50', '255.255.255.0', '192.168.1.255'))
 
 
 class WifiAndNetworkSettingsTest(unittest.TestCase):
@@ -369,16 +435,26 @@ class WifiAndNetworkSettingsTest(unittest.TestCase):
         self.assertTrue(dialog.connectButton.isEnabled())
         self.assertTrue(dialog.manualHintLabel.isHidden())
 
-    def test_a_manual_address_is_not_possible_yet_and_nothing_is_joined(self):
+    def test_a_manual_address_is_sent_to_the_deck(self):
         dialog = self.dialog()
-        dialog.networkNameEdit.setText('Open')
+        dialog.networkNameEdit.setText('Guest')
         dialog._address_selector.set_current_index(1)
         for edit, text in ((dialog.ipAddressEdit, '192.168.1.50'), (dialog.netmaskEdit, '255.255.255.0'),
-                           (dialog.gatewayEdit, '192.168.1.1')):
+                           (dialog.gatewayEdit, '192.168.1.1'), (dialog.dnsEdit, '192.168.1.2')):
             edit.setText(text)
         dialog.connectButton.click()
-        self.assertIn('cannot take an address', dialog.statusHintLabel.text())
-        self.assertFalse(dialog._joining)
+        self.assertTrue(wait_for(lambda: '192.168.1.50' in dialog.statusHintLabel.text()))
+        network = self.fake.contracts.network.values
+        self.assertEqual((network['ipv4.mode'], network['ipv4.static_prefix_len'], network['ipv4.static_dns']),
+                         (2, 24, bytes([192, 168, 1, 2])))
+
+    def test_the_gateway_and_the_dns_server_are_not_needed(self):
+        dialog = self.dialog()
+        dialog.networkNameEdit.setText('Guest')
+        dialog._address_selector.set_current_index(1)
+        dialog.ipAddressEdit.setText('192.168.1.50')
+        dialog.netmaskEdit.setText('255.255.255.0')
+        self.assertTrue(dialog.connectButton.isEnabled())
 
     def test_auto_still_connects(self):
         dialog = self.dialog()

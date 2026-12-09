@@ -143,12 +143,12 @@ class WifiCameraDevPanel(QWidget):
     def _show_dialog(self):
         from cfclient.ui.dialogs.wifi_dialog import WifiCameraDialog
         if self._dialog is None:
-            from cfclient.utils.camera_deck_fake import FakeCameraEndpoint, FakeWifi
+            from cfclient.utils.camera_deck_fake import FakeWifi
             from cfclient.utils.camera_wifi import CameraWifi
             # The dialog scans and joins with a fake deck, which keeps its state between the clicks. Joining
             # "QuatroGansos" works with the password "correct-password", the other networks work like that too.
-            endpoint = FakeCameraEndpoint()
-            wifi = CameraWifi(FakeWifi(endpoint, scan_seconds=1.0, join_seconds=1.5), endpoint)
+            fake = FakeWifi(scan_seconds=1.0, join_seconds=1.5)
+            wifi = CameraWifi(fake, fake.contracts)
             self._dialog = WifiCameraDialog(self._tab._helper, wifi_factory=lambda: wifi)
         self._apply_link()
         self._dialog.show()

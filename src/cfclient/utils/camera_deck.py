@@ -35,7 +35,7 @@ as a multiplier, anti-flicker as one setting, "no limit" for the frame rate), ch
 anything is sent so the user gets a clear message, and turns what cflib raises into a CameraDeckError. It has no Qt
 in it. The Wifi of the deck is in camera_wifi.py.
 
-A setting that this cflib does not have yet, such as mirror and flip before cflib got them, is reported as not
+A setting that this cflib or the firmware of the deck does not have is reported as not
 available, and the panel greys it out.
 
 The rules are the ones of the camera deck firmware (src/camera/camera_api.c, camera.c, camera_sensor.c).
@@ -46,15 +46,23 @@ from collections import namedtuple
 
 from cflib.crazyflie.apiservice import (ApiserviceBusyError, ApiserviceDisconnectedError, ApiserviceError,
                                         ApiserviceErrorCode, ApiserviceTimeoutError, EndpointError,
-                                        EndpointNotReadyError, UnexpectedResponseError, UnknownEndpointError)
+                                        EndpointNotReadyError, TrustedLinkRequiredError, UnexpectedResponseError,
+                                        UnknownEndpointError)
+from cflib.crazyflie.apiservice import ValueType
 from cflib.crazyflie.apiservice_codec import MalformedValueError
-from cflib.crazyflie.camera import ENDPOINT_PATH, CameraFraming, Factor, Rect
+from cflib.crazyflie.camera import (ENDPOINT_PATH, GAMMA_INPUTS, CameraFraming, Factor, LensShadingGains, Rect,
+                                    Rgb)
 
 __author__ = 'Bitcraze AB'
 __all__ = ['ENDPOINT_PATH', 'CameraDeck', 'CameraDeckError', 'CameraFraming', 'DEFAULT_FRAMING', 'check_framing',
-           'crop_steps', 'output_size', 'valid_scales', 'SETTINGS', 'FRAME_RATE_MIN', 'FRAME_RATE_NO_LIMIT']
+           'crop_steps', 'output_size', 'WIFI_SCRIPT', 'GAMMA_INPUTS', 'LensShadingGains', 'Rgb', 'valid_scales',
+           'SETTINGS', 'FRAME_RATE_MIN', 'FRAME_RATE_NO_LIMIT']
 
 logger = logging.getLogger(__name__)
+
+# The script that remembers a Wifi network in the Crazyflie, see camera_wifi.py. It is not one of the camera settings,
+# and sorts before them, so that the deck is on the network when they are set.
+WIFI_SCRIPT = 'cfc.0_wifi'
 
 # The view of the sensor that the picture is cut from, (0, 0) is the top left corner
 VIEW_WIDTH = 1280
@@ -111,6 +119,47 @@ AE_ZONE_WEIGHT_MAX = 3
 # What a camera deck starts with, for going back to it
 AE_DEFAULTS = {'ae_target': 64, 'ae_detect_range': 8, 'ae_converge_range': 4, 'ae_speed': 8, 'ae_max_periods': 16,
                'ae_zones': (1,) * AE_ZONE_COUNT}
+
+# What auto white balance steers by, see the camera.auto_white_balance_* paths of the firmware
+AWB_SPEED_MAX = 255
+AWB_FINE_SPEED_MAX = 7
+AWB_TOLERANCE_MAX = 15
+AWB_MIN_BRIGHTNESS_MAX = 31
+AWB_MAX_BRIGHTNESS_MAX = 255
+
+# The saturation is 128 for the color as it is, 0 for gray
+SATURATION_UNIT = 128
+SATURATION_MAX_RAW = 255
+SATURATION_MAX = SATURATION_MAX_RAW / SATURATION_UNIT
+SHARPNESS_MAX = 1023
+NOISE_REDUCTION_STRENGTH_MAX = 63
+
+# The color matrix is 3 rows (Y, Cb, Cr) of 3 factors (red, green, blue), 256 is 1. The gamma curve is the output for
+# each of GAMMA_INPUTS. The lens shading gains are 4 quadrants for each of the 4 colors of the sensor.
+COLOR_MATRIX_SIZE = 3
+COLOR_MATRIX_MIN = -1024
+COLOR_MATRIX_MAX = 1023
+GAMMA_MAX = 255
+LENS_SHADING_QUADRANTS = 4
+LENS_SHADING_GAIN_MAX = 127
+
+# What a camera deck starts with, for going back to it: the reset values of the sensor, read from a deck that had just
+# been switched on, and the color matrix of the firmware
+PICTURE_DEFAULTS = {
+    'awb_speed': 120,
+    'awb_fine_speed': 2,
+    'awb_tolerance': 0,
+    'awb_min_brightness': 5,
+    'awb_max_brightness': 208,
+    'color_matrix': ((77, 150, 29), (-129, -255, 384), (384, -321, -63)),
+    'saturation': 1.0,
+    'sharpness': 128,
+    'noise_reduction': True,
+    'noise_reduction_strength': 18,
+    'gamma': (0, 31, 45, 63, 78, 90, 110, 126, 142, 156, 180, 201, 221, 238, 255),
+    'lens_shading': False,
+    'lens_shading_gains': LensShadingGains(*((0,) * LENS_SHADING_QUADRANTS,) * 4),
+}
 
 # The whole view, nothing skipped, binned or scaled
 DEFAULT_FRAMING = CameraFraming(Rect(0, 0, VIEW_WIDTH, VIEW_HEIGHT))
@@ -170,7 +219,7 @@ class CameraDeckError(Exception):
 
     kind is one of 'unavailable' (the deck does not have the setting), 'rejected' (the value was not accepted),
     'busy' (not now, for example auto exposure has to be off), 'timeout' (no answer, it may or may not have been
-    applied), 'disconnected' and 'error'.
+    applied), 'disconnected', 'usb_required' (the Wifi can only be changed over USB) and 'error'.
     """
 
     def __init__(self, kind, message):
@@ -225,6 +274,22 @@ def _framing_to_lib(framing):
     return CameraFraming(Rect(*crop), Factor(*skip), Factor(*binning), Factor(*scale))
 
 
+def _saturation_to_wire(multiplier):
+    return min(max(round(multiplier * SATURATION_UNIT), 0), SATURATION_MAX_RAW)
+
+
+def _matrix_to_lib(rows):
+    return tuple(tuple(int(factor) for factor in row) for row in rows)
+
+
+def _gamma_to_lib(curve):
+    return tuple(int(output) for output in curve)
+
+
+def _lens_gains_to_lib(gains):
+    return LensShadingGains(*(tuple(int(gain) for gain in color) for color in gains))
+
+
 # What the UI calls the settings of the camera deck, and which setting of cf.camera it is (the attribute), with how the
 # value of the UI is turned into the one of cflib and back. The values of the UI are 'color' or 'grayscale', times for
 # the gains, microseconds for the exposure, and a CameraFraming. to_lib is None for a setting that is only read.
@@ -253,8 +318,22 @@ SETTINGS = {s.name: s for s in (
     Setting('max_frame_rate', 'max_frame_rate', _fps_to_wire, _fps_from_wire),
     Setting('frame_rate', 'frame_rate', None, int),
     Setting('auto_white_balance', 'auto_white_balance', bool, bool),
-    Setting('wb_gain_red', 'red_gain', _gain_to_wire, lambda raw: raw / GAIN_UNIT),
-    Setting('wb_gain_blue', 'blue_gain', _gain_to_wire, lambda raw: raw / GAIN_UNIT),
+    Setting('wb_gain_red', 'white_balance_red_gain', _gain_to_wire, lambda raw: raw / GAIN_UNIT),
+    Setting('wb_gain_blue', 'white_balance_blue_gain', _gain_to_wire, lambda raw: raw / GAIN_UNIT),
+    Setting('awb_speed', 'auto_white_balance_speed', int, int),
+    Setting('awb_fine_speed', 'auto_white_balance_fine_speed', int, int),
+    Setting('awb_tolerance', 'auto_white_balance_tolerance', int, int),
+    Setting('awb_min_brightness', 'auto_white_balance_min_brightness', int, int),
+    Setting('awb_max_brightness', 'auto_white_balance_max_brightness', int, int),
+    Setting('awb_scene_color', 'auto_white_balance_scene_color', None, _identity),
+    Setting('color_matrix', 'color_matrix', _matrix_to_lib, _identity),
+    Setting('saturation', 'saturation', _saturation_to_wire, lambda raw: raw / SATURATION_UNIT),
+    Setting('sharpness', 'sharpness', int, int),
+    Setting('noise_reduction', 'noise_reduction', bool, bool),
+    Setting('noise_reduction_strength', 'noise_reduction_strength', int, int),
+    Setting('gamma', 'gamma', _gamma_to_lib, _identity),
+    Setting('lens_shading', 'lens_shading', bool, bool),
+    Setting('lens_shading_gains', 'lens_shading_gains', _lens_gains_to_lib, _identity),
 )}
 
 # What cflib raises for a problem with a value or an answer, and not for the link or the deck
@@ -265,6 +344,9 @@ def _translate(error):
     """Turn what cflib raises into a CameraDeckError with a message for the user"""
     if isinstance(error, CameraDeckError):
         return error
+    if isinstance(error, TrustedLinkRequiredError):
+        return CameraDeckError('usb_required', 'Connect to the Crazyflie over USB to change the Wifi of the camera '
+                                               'deck')
     if isinstance(error, EndpointError):
         detail = error.detail or str(error)
         code = error.code
@@ -299,8 +381,9 @@ class CameraDeck:
     UI has to call them from a thread of its own.
     """
 
-    def __init__(self, camera):
+    def __init__(self, camera, storage=None):
         self._camera = camera
+        self._storage = storage
 
     @classmethod
     def from_crazyflie(cls, cf):
@@ -309,7 +392,7 @@ class CameraDeck:
         if camera is None:
             return None
         try:
-            return cls(camera) if camera.is_present() else None
+            return cls(camera, cf.apiservice.storage) if camera.is_present() else None
         except ApiserviceError as e:
             logger.warning('Could not look for the camera deck: %s', e)
             return None
@@ -321,8 +404,17 @@ class CameraDeck:
     @property
     def storage(self):
         """The API storage of the Crazyflie, where the settings can be kept for the next time the deck comes up"""
-        # TODO: cflib has no public way to the storage from a Camera yet
-        return self._camera._storage()
+        if self._storage is None:
+            raise CameraDeckError('unavailable', 'This Crazyflie cannot store settings')
+        return self._storage
+
+    def stored(self, name):
+        """A script of settings to store in the Crazyflie for the deck, to record() into. Nothing is written until it
+        is committed. Raises CameraDeckError."""
+        try:
+            return self.storage.stored(self._camera.endpoint(), name)
+        except LIB_ERRORS as e:
+            raise _translate(e)
 
     def record(self, script, name, value):
         """Add a setting, with a value of the UI, to a script that is being recorded for the store of the Crazyflie.
@@ -332,15 +424,25 @@ class CameraDeck:
                 if value not in ('off', '50hz', '60hz'):
                     raise CameraDeckError('rejected', 'anti-flicker is off, 50hz or 60hz')
                 if value != 'off':
-                    self._camera.mains_frequency.record(script, int(value[:2]))
-                self._camera.anti_flicker.record(script, value != 'off')
+                    self._record_step(script, self._camera.mains_frequency, int(value[:2]))
+                self._record_step(script, self._camera.anti_flicker, value != 'off')
                 return
             setting, lib = self._lib_setting(name)
             if setting.to_lib is None:
                 raise CameraDeckError('rejected', 'This is only read from the camera deck')
-            lib.record(script, setting.to_lib(value))
+            self._record_step(script, lib, setting.to_lib(value))
         except LIB_ERRORS as e:
             raise _translate(e)
+
+    @staticmethod
+    def _record_step(script, lib, value):
+        """A SET of a setting of cflib in a script. cflib has no call for it, the step is made from the path, the type
+        on the wire and the encoding of the setting."""
+        # TODO: ask cflib for a public way to record a setting, this uses its encoder
+        if isinstance(value, bool) and lib.value_type not in (ValueType.BOOL,):
+            raise TypeError('%s takes an int, not a bool' % lib.path)
+        encode = getattr(lib, '_encode', None)
+        script.set(lib.path, encode(value) if encode else value, lib.value_type)
 
     def _lib_setting(self, name):
         """The Setting of the UI and the setting of cflib it is. A setting that this cflib does not have yet is not

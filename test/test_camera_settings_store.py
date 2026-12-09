@@ -13,16 +13,16 @@ from cfclient.utils.camera_deck import CameraDeckError
 from cfclient.utils.camera_deck_fake import FakeCameraEndpoint, fake_deck
 from cfclient.utils.camera_settings_file import (SettingsFileError, dump_settings, parse_settings, read_file,
                                                  write_file)
-from cfclient.utils.camera_settings_store import (DEFAULTS, SCRIPT_PREFIX, apply_values, groups_of, reset_to_defaults,
-                                                  save_to_store, store_status)
+from cfclient.utils.camera_settings_store import (DEFAULTS, SCRIPT_PREFIX, apply_values, groups_of,
+                                                  reset_to_defaults, save_to_store, store_status)
 
-NOT_IN_CFLIB = ('mirror', 'flip')
+MEASURED = ('frame_rate', 'ae_brightness', 'awb_scene_color')
 
 
 def settable(deck):
-    """What the deck has now, without what it measures and without what cflib does not have yet"""
+    """What the deck has now, without what it measures"""
     values, _, _ = deck.read_all()
-    for name in ('frame_rate', 'ae_brightness') + NOT_IN_CFLIB:
+    for name in MEASURED:
         values.pop(name, None)
     return values
 
@@ -84,6 +84,14 @@ class FileTest(unittest.TestCase):
             write_file(path, values)
             self.assertEqual(read_file(path)[0]['ae_target'], values['ae_target'])
 
+    def test_a_table_of_the_wrong_shape_is_refused(self):
+        text = ('type: camera_settings\nversion: 1\nsettings:\n  color_matrix: [[1, 2], [3, 4]]\n  gamma: [1, 2, 3]\n'
+                '  lens_shading_gains: {red: [1, 2, 3, 4]}\n  saturation: 3\n  awb_tolerance: 16\n')
+        with self.assertRaises(SettingsFileError) as caught:
+            parse_settings(text)
+        for name in ('color_matrix', 'gamma', 'lens_shading_gains', 'saturation', 'awb_tolerance'):
+            self.assertIn(name, str(caught.exception))
+
     def test_a_file_can_have_some_of_the_settings(self):
         values, _ = parse_settings('type: camera_settings\nversion: 1\nsettings:\n  ae_target: 90\n')
         self.assertEqual(values, {'ae_target': 90})
@@ -136,7 +144,7 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual(result.failed, {})
 
     def test_a_setting_that_is_refused_does_not_stop_the_others(self):
-        deck = fake_deck()
+        deck = fake_deck(FakeCameraEndpoint(without=('camera.mirror',)))
         result = apply_values(deck, {'ae_target': 90, 'mirror': True, 'ae_speed': 3})
         self.assertEqual(list(result.failed), ['mirror'])
         self.assertEqual(deck.get('ae_speed'), 3)
@@ -166,6 +174,8 @@ class StoreTest(unittest.TestCase):
         apply_values(self.deck, {'ae_target': 90, 'ae_zones': (3,) * 16, 'auto_exposure': False,
                                  'exposure_time': 5000, 'gain': 2.0, 'anti_flicker': '60hz',
                                  'auto_white_balance': False, 'wb_gain_red': 1.0, 'wb_gain_blue': 2.0,
+                                 'mirror': True, 'saturation': 1.5, 'sharpness': 200, 'noise_reduction': False,
+                                 'awb_tolerance': 9, 'gamma': tuple(range(0, 150, 10)),
                                  'framing': CameraFraming(Rect(0, 0, 640, 352), Factor(1, 1), Factor(1, 1),
                                                           Factor(1, 1))})
         wanted = settable(self.deck)
@@ -180,6 +190,19 @@ class StoreTest(unittest.TestCase):
                 self.assertAlmostEqual(values[name], value, delta=100)
             else:
                 self.assertEqual(values[name], value, name)
+
+    def test_a_store_with_small_scripts_gets_them_in_parts(self):
+        self.storage.max_script_size = 180
+        apply_values(self.deck, {'ae_target': 90, 'ae_detect_range': 20, 'ae_converge_range': 9, 'ae_speed': 3,
+                                 'ae_max_periods': 4})
+        wanted = settable(self.deck)
+        status = save_to_store(self.deck, wanted)
+        self.assertEqual([info.name for info in status.ours], ['cfc.2_tuning', 'cfc.2_tuning.2'])
+        self.assertTrue(all(info.size <= 180 for info in status.ours))
+        fresh = FakeCameraEndpoint()
+        self.storage._endpoint = fresh
+        self.assertEqual(self.storage.replay(), [])
+        self.assertEqual(fake_deck(fresh).get('ae_max_periods'), 4)
 
     def test_storing_again_replaces_what_was_stored(self):
         apply_values(self.deck, {'ae_target': 90, 'color_mode': 'grayscale'})
@@ -229,7 +252,7 @@ class ResetTest(unittest.TestCase):
         self.assertEqual(deck.get('color_mode'), 'color')
         self.assertEqual(deck.get('anti_flicker'), '50hz')
         self.assertTrue(deck.get('auto_white_balance'))
-        self.assertEqual(list(result.failed), ['mirror', 'flip'])
+        self.assertEqual(result.failed, {})
 
     def test_the_scripts_of_others_stay_unless_asked(self):
         deck = fake_deck()

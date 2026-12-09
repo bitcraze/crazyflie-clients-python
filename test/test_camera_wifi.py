@@ -15,16 +15,16 @@ if not camera_wifi.WIFI_API_AVAILABLE:
 from cflib.crazyflie.apiservice import ApiserviceErrorCode, EndpointError  # noqa: E402
 from cflib.crazyflie.wifi import AccessPoint, WifiAuth, WifiState  # noqa: E402
 
-from cfclient.utils.camera_deck_fake import FakeCameraEndpoint, FakeWifi  # noqa: E402
-from cfclient.utils.camera_wifi import CameraWifi  # noqa: E402
+from cfclient.utils.camera_deck_fake import FakeWifi  # noqa: E402
+from cfclient.utils.camera_wifi import (AP_ADDRESS, CameraWifi, StaticAddress, access_point, station,  # noqa: E402
+                                        steps_of)
 
 PASSWORD = FakeWifi.PASSWORD
 
 
 def make(**arguments):
-    endpoint = FakeCameraEndpoint()
-    fake = FakeWifi(endpoint, scan_seconds=0.01, join_seconds=0.01, **arguments)
-    return CameraWifi(fake, endpoint), fake
+    fake = FakeWifi(scan_seconds=0.01, join_seconds=0.01, **arguments)
+    return CameraWifi(fake, fake.contracts), fake
 
 
 class ScanTest(unittest.TestCase):
@@ -68,7 +68,9 @@ class JoinTest(unittest.TestCase):
         self.assertEqual((status.state, status.ssid, status.ip, status.netmask, status.gateway, status.dns),
                          ('got_ip', 'QuatroGansos', '192.168.68.126', '255.255.255.0', '192.168.68.1',
                           '83.233.79.36'))
-        self.assertEqual(fake.calls, [('set_credentials', 'QuatroGansos'), ('connect',)])
+        self.assertEqual(fake.calls[-1], ('connect',))
+        self.assertEqual(fake.contracts.wifi.values['ssid'], b'QuatroGansos')
+        self.assertEqual(fake.contracts.network.values['ipv4.mode'], 1)
 
     def test_an_open_network_needs_no_password(self):
         self.assertEqual(make()[0].join('Guest', '').state, 'got_ip')
@@ -88,17 +90,18 @@ class JoinTest(unittest.TestCase):
         self.assertIn('not found', raised.exception.message)
 
     def test_a_join_that_takes_too_long_times_out(self):
-        wifi = CameraWifi(FakeWifi(join_seconds=5), None)
+        fake = FakeWifi(join_seconds=5)
+        wifi = CameraWifi(fake, fake.contracts)
         with self.assertRaises(CameraDeckError) as raised:
             wifi.join('QuatroGansos', PASSWORD, timeout=0.2)
         self.assertEqual(raised.exception.kind, 'timeout')
+        self.assertIn('address', raised.exception.message)
 
-    def test_a_name_or_password_the_deck_does_not_take(self):
+    def test_a_setup_the_deck_does_not_take(self):
         wifi, _ = make()
         with self.assertRaises(CameraDeckError) as raised:
-            wifi.join('QuatroGansos', 'short')
-        self.assertEqual(raised.exception.kind, 'rejected')
-        self.assertNotIn('short', raised.exception.message)
+            wifi.join('', 'password1')
+        self.assertIn('SSID', raised.exception.message)
 
     def test_a_deck_that_is_not_ready_is_said_in_words(self):
         from cflib.crazyflie.apiservice import EndpointNotReadyError
@@ -111,10 +114,106 @@ class JoinTest(unittest.TestCase):
 
     def test_an_error_of_the_api_service_is_translated(self):
         fake = MagicMock()
-        fake.set_credentials.side_effect = EndpointError(ApiserviceErrorCode.BUSY, 'WiFi busy')
+        contracts = MagicMock()
+        contracts.wifi.set.side_effect = EndpointError(ApiserviceErrorCode.BUSY, 'WiFi busy')
         with self.assertRaises(CameraDeckError) as raised:
-            CameraWifi(fake, None).join('x', 'password1')
+            CameraWifi(fake, contracts).join('x', 'password1')
         self.assertEqual(raised.exception.kind, 'busy')
+
+
+class StaticAddressTest(unittest.TestCase):
+    def test_a_manual_address_is_set_as_the_contract_has_it(self):
+        wifi, fake = make()
+        static = StaticAddress('192.168.1.50', '255.255.255.0', '192.168.1.1', '')
+        status = wifi.join('QuatroGansos', PASSWORD, static)
+        network = fake.contracts.network.values
+        self.assertEqual((network['ipv4.mode'], network['ipv4.static_address'], network['ipv4.static_prefix_len'],
+                          network['ipv4.static_gateway'], network['ipv4.static_dns']),
+                         (2, bytes([192, 168, 1, 50]), 24, bytes([192, 168, 1, 1]), bytes(4)))
+        self.assertEqual((status.state, status.ip, status.netmask, status.gateway),
+                         ('got_ip', '192.168.1.50', '255.255.255.0', '192.168.1.1'))
+
+    def test_a_gateway_that_is_not_on_the_network_is_refused_by_the_deck(self):
+        wifi, _ = make()
+        with self.assertRaises(CameraDeckError) as raised:
+            wifi.join('QuatroGansos', PASSWORD, StaticAddress('192.168.1.50', '255.255.255.0', '10.0.0.1', ''))
+        self.assertEqual(raised.exception.kind, 'busy')
+
+    def test_the_steps_set_everything_so_that_nothing_is_left_of_an_earlier_setup(self):
+        static = StaticAddress('10.0.0.5', '255.255.0.0', '', '')
+        paths = [(contract, path) for contract, path, *_ in steps_of(station('x', 'password1', static))]
+        for path in ('ipv4.mode', 'ipv4.static_address', 'ipv4.static_prefix_len', 'ipv4.static_gateway',
+                     'ipv4.static_dns'):
+            self.assertIn(('network', path), paths)
+
+    def test_only_the_password_is_secret(self):
+        secret = [path for _, path, _, _, is_secret in steps_of(station('x', 'password1')) if is_secret]
+        self.assertEqual(secret, ['password'])
+
+
+class AccessPointTest(unittest.TestCase):
+    def test_the_deck_makes_a_network_and_gives_out_addresses(self):
+        wifi, fake = make()
+        status = wifi.create('my-deck', 'password1', 11)
+        wifi_values, network = fake.contracts.wifi.values, fake.contracts.network.values
+        self.assertEqual((wifi_values['mode'], wifi_values['ap_channel'], network['ipv4.mode']), (1, 11, 3))
+        self.assertEqual((status.state, status.mode, status.ip, status.netmask),
+                         ('got_ip', 'access_point', AP_ADDRESS, '255.255.255.0'))
+
+    def test_it_cannot_scan_while_it_makes_a_network(self):
+        wifi, _ = make()
+        wifi.create('my-deck', 'password1', 11)
+        with self.assertRaises(CameraDeckError) as raised:
+            wifi.scan()
+        self.assertEqual(raised.exception.kind, 'busy')
+        self.assertIn('Disconnect', raised.exception.message)
+
+    def test_an_open_network_has_no_password(self):
+        _, _, password, *_ = steps_of(access_point('open-deck', '', 6))[2]
+        self.assertEqual(password, '')
+
+
+class OverRadioTest(unittest.TestCase):
+    def test_a_change_of_the_wifi_needs_usb_and_says_so(self):
+        wifi, _ = make(trusted=False)
+        for action in (lambda: wifi.scan(), lambda: wifi.join('QuatroGansos', PASSWORD), wifi.leave):
+            with self.assertRaises(CameraDeckError) as raised:
+                action()
+            self.assertEqual(raised.exception.kind, 'usb_required')
+            self.assertIn('USB', raised.exception.message)
+
+    def test_the_status_can_be_read_over_any_link(self):
+        wifi, _ = make(trusted=False)
+        self.assertEqual(wifi.status().state, 'disconnected')
+
+
+class RememberTest(unittest.TestCase):
+    def test_the_network_is_kept_in_a_script_with_the_password_as_a_secret(self):
+        wifi, fake = make()
+        wifi.remember(station('QuatroGansos', PASSWORD))
+        storage = fake.contracts.storage
+        self.assertEqual(storage.names(), ['cfc.0_wifi'])
+        steps = storage.read('deck:bcCam', 'cfc.0_wifi')
+        by_path = {step.path: step for step in steps}
+        self.assertEqual(by_path['wifi.ssid'].value, b'QuatroGansos')
+        self.assertIsNone(by_path['wifi.password'].value)           # never given back
+        self.assertTrue(by_path['wifi.password'].secret)
+        self.assertEqual(steps[-1].path, 'wifi.connect')            # and it joins
+        self.assertNotIn(PASSWORD, str([str(step) for step in steps]))
+
+    def test_it_says_which_network_is_remembered_and_forgets_it(self):
+        wifi, _ = make()
+        self.assertIsNone(wifi.remembered())
+        wifi.remember(access_point('my-deck', 'password1', 11))
+        self.assertEqual(tuple(wifi.remembered()), ('my-deck', True))
+        wifi.forget()
+        self.assertIsNone(wifi.remembered())
+
+    def test_remembering_needs_usb(self):
+        wifi, fake = make()
+        fake.contracts.storage.online = False
+        with self.assertRaises(CameraDeckError):
+            wifi.remember(station('QuatroGansos', PASSWORD))
 
 
 class StatusTest(unittest.TestCase):
@@ -131,6 +230,18 @@ class StatusTest(unittest.TestCase):
                             (WifiState.FAILED, 'failed')):
             wifi, _ = make(join_state=state)
             self.assertEqual(wifi.status().state, name)
+
+    def test_a_link_without_an_address_yet_is_connected_and_with_one_it_is_got_ip(self):
+        self.assertEqual(make(join_state=WifiState.CONNECTED, has_address=True)[0].status().state, 'got_ip')
+
+    def test_a_failed_link_says_why_and_the_deck_keeps_trying(self):
+        wifi, fake = make()
+        with self.assertRaises(CameraDeckError):
+            wifi.join('QuatroGansos', 'wrong-password')
+        fake._state = WifiState.FAILED          # the real deck is still trying, only the dialog told it to stop
+        status = wifi.status()
+        self.assertEqual(status.state, 'failed')
+        self.assertIn('password', status.reason)
 
     def test_without_cf_wifi_there_is_no_wifi(self):
         cf = MagicMock(spec=['apiservice'])

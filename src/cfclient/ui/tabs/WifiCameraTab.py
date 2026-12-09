@@ -766,7 +766,12 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
             return
         on_network = status.state == 'got_ip'
         pc_on_network = on_network and (self._streaming or _computer_is_on_network_of(status.ip))
-        self.set_camera_status(on_network, pc_on_network, network=status.ssid or None)
+        # The deck says whether it joined a network or made its own, and the status asks for what fits
+        own = status.mode == 'access_point'
+        self._wifi_mode = WifiMode.CREATE if own else WifiMode.JOIN
+        name = status.ssid or None
+        self.set_camera_status(on_network, pc_on_network, network=None if own else name,
+                               own_network=name if own else None)
 
     def _camera_status_text(self):
         mode = self._wifi_mode

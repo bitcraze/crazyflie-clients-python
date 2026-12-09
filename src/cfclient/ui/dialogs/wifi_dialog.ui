@@ -183,29 +183,7 @@
           <property name="wordWrap"><bool>true</bool></property>
          </widget>
         </item>
-        <item row="5" column="0">
-         <widget class="QLabel" name="createMaxDevicesLabel">
-          <property name="text"><string>Max devices</string></property>
-         </widget>
-        </item>
-        <item row="5" column="1">
-         <widget class="QSpinBox" name="createMaxDevicesSpin">
-          <property name="minimum"><number>1</number></property>
-          <property name="maximum"><number>4</number></property>
-          <property name="value"><number>4</number></property>
-         </widget>
-        </item>
        </layout>
-      </item>
-      <item>
-       <widget class="QCheckBox" name="createHiddenCheck">
-        <property name="text"><string>Hide network name</string></property>
-       </widget>
-      </item>
-      <item>
-       <widget class="QCheckBox" name="createIsolationCheck">
-        <property name="text"><string>Keep connected devices from reaching each other</string></property>
-       </widget>
       </item>
         </layout>
        </widget>
@@ -268,7 +246,17 @@
            </item>
            <item row="2" column="1">
             <widget class="QLineEdit" name="gatewayEdit">
-             <property name="placeholderText"><string>192.168.1.1</string></property>
+             <property name="placeholderText"><string>192.168.1.1 (optional)</string></property>
+            </widget>
+           </item>
+           <item row="3" column="0">
+            <widget class="QLabel" name="dnsLabel">
+             <property name="text"><string>DNS server</string></property>
+            </widget>
+           </item>
+           <item row="3" column="1">
+            <widget class="QLineEdit" name="dnsEdit">
+             <property name="placeholderText"><string>192.168.1.1 (optional)</string></property>
             </widget>
            </item>
           </layout>
@@ -292,6 +280,12 @@
       <property name="topMargin"><number>0</number></property>
       <property name="rightMargin"><number>0</number></property>
       <property name="bottomMargin"><number>0</number></property>
+      <item>
+       <widget class="QCheckBox" name="rememberCheck">
+        <property name="toolTip"><string>The Crazyflie keeps this network, with its password, and the camera deck joins it each time it is switched on. Without it the camera deck forgets the network when it is powered off.</string></property>
+        <property name="text"><string>Remember in the Crazyflie</string></property>
+       </widget>
+      </item>
       <item>
        <spacer name="actionRowSpacer">
         <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
@@ -349,6 +343,29 @@
           <property name="visible"><bool>false</bool></property>
           <property name="toolTip"><string>The camera deck stays on the network, and joins it again if the connection is lost, until it is powered off or told to leave.</string></property>
           <property name="text"><string>Disconnect</string></property>
+         </widget>
+        </item>
+       </layout>
+      </item>
+      <item>
+       <layout class="QHBoxLayout" name="rememberedLayout">
+        <item>
+         <widget class="QLabel" name="rememberedLabel">
+          <property name="visible"><bool>false</bool></property>
+          <property name="wordWrap"><bool>true</bool></property>
+         </widget>
+        </item>
+        <item>
+         <spacer name="rememberedSpacer">
+          <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
+          <property name="sizeHint" stdset="0"><size><width>40</width><height>20</height></size></property>
+         </spacer>
+        </item>
+        <item>
+         <widget class="QPushButton" name="forgetButton">
+          <property name="visible"><bool>false</bool></property>
+          <property name="toolTip"><string>Delete the network from the Crazyflie. The camera deck stays on it until it is powered off.</string></property>
+          <property name="text"><string>Forget</string></property>
          </widget>
         </item>
        </layout>

@@ -63,10 +63,11 @@ FOLLOW_UPS = {
     'max_frame_rate': (None, ('frame_rate',)),
 }
 # The frame rate also changes by itself, as auto exposure picks longer exposures in the dark, so it is read now and
-# then, in seconds. The brightness that auto exposure measures changes all the time, so it is read with it.
+# then, in seconds. The brightness and color that the deck measures
+# change all the time, so they are read with it.
 FRAME_RATE_INTERVAL = 2.0
 # What is read now and then, besides the Wifi
-POLLED = ('frame_rate', 'ae_brightness')
+POLLED = ('frame_rate', 'ae_brightness', 'awb_scene_color')
 # The tasks of the saved settings
 STORE_TASKS = ('export', 'import', 'save', 'reset', 'store_status')
 # The Wifi of the deck is read now and then too, as it changes by itself: the network can be lost and rejoined, and the

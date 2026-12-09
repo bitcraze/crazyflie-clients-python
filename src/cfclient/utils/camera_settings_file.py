@@ -44,10 +44,14 @@ that is wrong is refused as a whole and says what is wrong. It has no Qt in it.
 import yaml
 
 from cfclient.utils.camera_deck import (AE_PERIODS_MAX, AE_PERIODS_MIN, AE_RANGE_MAX, AE_SPEED_MAX, AE_TARGET_MAX,
-                                        AE_ZONE_COLUMNS, AE_ZONE_COUNT, AE_ZONE_WEIGHT_MAX, EXPOSURE_MAX_US,
-                                        EXPOSURE_MIN_US, FRAME_RATE_MIN, GAIN_ANALOG_MAX, GAIN_ANALOG_MIN,
-                                        GAIN_ANALOG_UNIT, GAIN_DIGITAL_VALUES, GAIN_MAX, CameraFraming, Factor, Rect,
-                                        check_framing)
+                                        AE_ZONE_COLUMNS, AE_ZONE_COUNT, AE_ZONE_WEIGHT_MAX, AWB_FINE_SPEED_MAX,
+                                        AWB_MAX_BRIGHTNESS_MAX, AWB_MIN_BRIGHTNESS_MAX, AWB_SPEED_MAX,
+                                        AWB_TOLERANCE_MAX, COLOR_MATRIX_MAX, COLOR_MATRIX_MIN, COLOR_MATRIX_SIZE,
+                                        EXPOSURE_MAX_US, EXPOSURE_MIN_US, FRAME_RATE_MIN, GAIN_ANALOG_MAX,
+                                        GAIN_ANALOG_MIN, GAIN_ANALOG_UNIT, GAIN_DIGITAL_VALUES, GAIN_MAX, GAMMA_INPUTS,
+                                        GAMMA_MAX, LENS_SHADING_GAIN_MAX, LENS_SHADING_QUADRANTS,
+                                        NOISE_REDUCTION_STRENGTH_MAX, SATURATION_MAX, SHARPNESS_MAX, CameraFraming,
+                                        Factor, LensShadingGains, Rect, check_framing)
 from cfclient.utils.camera_settings_store import SETTING_NAMES
 
 __author__ = 'Bitcraze AB'
@@ -128,6 +132,30 @@ def _zones(raw):
     return weights
 
 
+def _integers(raw, count, low, high, what):
+    if not isinstance(raw, (list, tuple)) or len(raw) != count:
+        raise ValueError('%s must be %d whole numbers' % (what, count))
+    return tuple(_integer(low, high)(value) for value in raw)
+
+
+def _color_matrix(raw):
+    if not isinstance(raw, (list, tuple)) or len(raw) != COLOR_MATRIX_SIZE:
+        raise ValueError('must be %d rows' % COLOR_MATRIX_SIZE)
+    return tuple(_integers(row, COLOR_MATRIX_SIZE, COLOR_MATRIX_MIN, COLOR_MATRIX_MAX, 'each row') for row in raw)
+
+
+def _gamma(raw):
+    return _integers(raw, len(GAMMA_INPUTS), 0, GAMMA_MAX, 'the curve')
+
+
+def _lens_shading_gains(raw):
+    colors = LensShadingGains._fields
+    if not isinstance(raw, dict) or set(raw) != set(colors):
+        raise ValueError('must have %s' % ', '.join(colors))
+    return LensShadingGains(*(_integers(raw[color], LENS_SHADING_QUADRANTS, 0, LENS_SHADING_GAIN_MAX, color)
+                              for color in colors))
+
+
 def _max_frame_rate(raw):
     if raw is None:
         return None
@@ -155,6 +183,19 @@ _CHECKS = {
     'auto_white_balance': _bool,
     'wb_gain_red': lambda raw: float(_number(raw, 0, GAIN_MAX)),
     'wb_gain_blue': lambda raw: float(_number(raw, 0, GAIN_MAX)),
+    'awb_speed': _integer(0, AWB_SPEED_MAX),
+    'awb_fine_speed': _integer(0, AWB_FINE_SPEED_MAX),
+    'awb_tolerance': _integer(0, AWB_TOLERANCE_MAX),
+    'awb_min_brightness': _integer(0, AWB_MIN_BRIGHTNESS_MAX),
+    'awb_max_brightness': _integer(0, AWB_MAX_BRIGHTNESS_MAX),
+    'color_matrix': _color_matrix,
+    'saturation': lambda raw: float(_number(raw, 0, SATURATION_MAX)),
+    'sharpness': _integer(0, SHARPNESS_MAX),
+    'noise_reduction': _bool,
+    'noise_reduction_strength': _integer(0, NOISE_REDUCTION_STRENGTH_MAX),
+    'gamma': _gamma,
+    'lens_shading': _bool,
+    'lens_shading_gains': _lens_shading_gains,
 }
 
 
@@ -165,7 +206,13 @@ def _to_plain(name, value):
                 'scale': list(value.scale)}
     if name == 'ae_zones':
         return [list(value[row:row + AE_ZONE_COLUMNS]) for row in range(0, AE_ZONE_COUNT, AE_ZONE_COLUMNS)]
-    if name in ('gain', 'wb_gain_red', 'wb_gain_blue'):
+    if name == 'color_matrix':
+        return [list(row) for row in value]
+    if name == 'gamma':
+        return list(value)
+    if name == 'lens_shading_gains':
+        return {color: list(gains) for color, gains in zip(LensShadingGains._fields, value)}
+    if name in ('gain', 'wb_gain_red', 'wb_gain_blue', 'saturation'):
         return round(float(value), 4)
     return value
 

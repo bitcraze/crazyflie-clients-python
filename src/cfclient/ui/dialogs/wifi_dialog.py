@@ -46,7 +46,7 @@ from cflib.crazyflie.mem import MemoryElement
 from cfclient.ui.widgets.segmented_control import Segment, SegmentedControl
 from cfclient.utils import radio_wifi_channels as channels
 from cfclient.utils.camera_deck import CameraDeckError
-from cfclient.utils.camera_wifi import CameraWifi, security_name
+from cfclient.utils.camera_wifi import CameraWifi, StaticAddress, access_point, security_name, station
 from cfclient.utils.wifi_mode import AddressMode, WifiMode
 
 __author__ = 'Bitcraze AB'
@@ -86,8 +86,11 @@ CONNECTING_HINT = 'Connecting to "%s"... this can take up to half a minute.'
 JOINED_HINT = ('The camera deck joined "%s" and has the address %s. You can now connect to the Crazyflie over '
                'radio again.')
 LEFT_HINT = 'The camera deck left the network.'
+REMEMBERED_HINT = ' It is remembered in the Crazyflie, and the camera deck joins it each time it is switched on.'
+NOT_REMEMBERED_HINT = ' It could not be remembered in the Crazyflie: %s'
+REMEMBERED_TEXT = 'Remembered in the Crazyflie: "%s"%s'
+FORGOT_HINT = 'The network is forgotten. The camera deck stays on it until it is switched off.'
 JOIN_FAILED_HINT = 'Could not connect: %s'
-NOT_AVAILABLE_HINT = 'The camera deck cannot create a network yet, this needs a newer firmware.'
 SETUP_DONE_HINT = 'The Wifi settings are saved. You can now connect to the Crazyflie over radio again.'
 # The computer has to join the deck's own network too, which only it can do
 SETUP_CREATED_HINT = ('The network "%s" is created. Connect this computer to it in the Wifi settings of your '
@@ -129,12 +132,19 @@ ADDRESS_DISABLED_TIPS = {
     WifiMode.JOIN: 'Only for an access point, a network that is joined has its own server for addresses',
     WifiMode.CREATE: 'The camera deck is the server for addresses on its own network',
 }
-MANUAL_NOT_AVAILABLE_HINT = 'The camera deck cannot take an address from you yet, this needs a newer firmware.'
+# The addresses that cannot be the one of a device: this network, loopback, multicast and reserved, as the deck checks
+NOT_UNICAST = [ipaddress.IPv4Network(network) for network in ('0.0.0.0/8', '127.0.0.0/8', '224.0.0.0/4',
+                                                              '240.0.0.0/4')]
 
 
-def manual_address_problem(address, netmask, gateway):
-    """What is wrong with an address, netmask and gateway that were typed, None when they fit. Nothing is said for
-    what has not been typed yet."""
+def _is_unicast(address):
+    return not any(address in network for network in NOT_UNICAST)
+
+
+def manual_address_problem(address, netmask, gateway, dns=''):
+    """What is wrong with an address, netmask, gateway and DNS server that were typed, None when they fit, with the
+    rules of the deck. The gateway and the DNS server are not needed. Nothing is said for what has not been typed
+    yet."""
     try:
         if address:
             ipaddress.IPv4Address(address)
@@ -144,8 +154,8 @@ def manual_address_problem(address, netmask, gateway):
         if netmask:
             mask = ipaddress.IPv4Address(netmask)
             bits = int(mask)
-            # A netmask is ones and then zeros
-            if bits == 0 or (bits | (bits - 1)) != 0xFFFFFFFF:
+            # A netmask is ones and then zeros, and the deck takes at most 30 bits, a network of 2 devices
+            if bits == 0 or (bits | (bits - 1)) != 0xFFFFFFFF or bin(bits).count('1') > 30:
                 raise ValueError
     except ValueError:
         return 'The netmask is not a mask like 255.255.255.0.'
@@ -154,12 +164,27 @@ def manual_address_problem(address, netmask, gateway):
             ipaddress.IPv4Address(gateway)
     except ValueError:
         return 'The gateway is not an address like 192.168.1.1.'
-    if address and netmask and gateway:
+    try:
+        if dns:
+            ipaddress.IPv4Address(dns)
+    except ValueError:
+        return 'The DNS server is not an address like 192.168.1.1.'
+    if address and not _is_unicast(ipaddress.IPv4Address(address)):
+        return 'The IP address is not one that a device can have, pick another.'
+    if dns and not _is_unicast(ipaddress.IPv4Address(dns)):
+        return 'The DNS server is not an address of a device.'
+    if address and netmask:
         network = ipaddress.IPv4Network('%s/%s' % (address, netmask), strict=False)
-        if ipaddress.IPv4Address(gateway) not in network:
-            return 'The gateway is not on the same network as the IP address.'
         if ipaddress.IPv4Address(address) in (network.network_address, network.broadcast_address):
             return 'The IP address is the address of the whole network, pick another.'
+        if gateway:
+            host = ipaddress.IPv4Address(gateway)
+            if host not in network:
+                return 'The gateway is not on the same network as the IP address.'
+            if host in (network.network_address, network.broadcast_address) or not _is_unicast(host):
+                return 'The gateway is the address of the whole network, pick another.'
+            if host == ipaddress.IPv4Address(address):
+                return 'The gateway is the same as the IP address.'
     return None
 
 
@@ -250,6 +275,7 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
     _join_finished_signal = pyqtSignal(object, str)
     _leave_finished_signal = pyqtSignal(object, str)
     _status_read_signal = pyqtSignal(object, str)
+    _remembered_read_signal = pyqtSignal(object)
 
     def __init__(self, helper, *args, wifi_factory=None):
         super(WifiCameraDialog, self).__init__(*args)
@@ -271,6 +297,9 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
         self._selected_network = (None, None, None)     # name, channel and security of the one picked from a scan
         # What was last sent to the deck, to say what to do next when it has worked
         self._last_setup = None
+        # What came of remembering the network in the Crazyflie after the last join: '' for it did not matter,
+        # 'ok', or why not
+        self._remember_result = ''
 
         self._banner_style = ''
         self._apply_banner_style()
@@ -293,7 +322,7 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
         self.addressSelectorLayout.addWidget(self._address_selector)
         self._address_selector.currentIndexChanged.connect(self._on_address_changed)
         self.addressSelectorLayout.addStretch()
-        for edit in (self.ipAddressEdit, self.netmaskEdit, self.gatewayEdit):
+        for edit in (self.ipAddressEdit, self.netmaskEdit, self.gatewayEdit, self.dnsEdit):
             edit.textChanged.connect(self._update_manual_hint)
             edit.textChanged.connect(self._update_connect_button)
         # What was picked for a network that is joined, to go back to when the mode is changed back
@@ -312,6 +341,7 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
         self.networkNameEdit.textChanged.connect(self._update_connect_button)
         self.passwordEdit.textChanged.connect(self._update_connect_button)
         self.disconnectButton.clicked.connect(self._on_disconnect_clicked)
+        self.forgetButton.clicked.connect(self._on_forget_clicked)
         self.networkNameEdit.textChanged.connect(self._on_network_name_edited)
 
         self.createButton.clicked.connect(self._on_create_clicked)
@@ -335,6 +365,7 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
         self._join_finished_signal.connect(self._on_join_finished)
         self._leave_finished_signal.connect(self._on_leave_finished)
         self._status_read_signal.connect(self._on_status_read)
+        self._remembered_read_signal.connect(self._show_remembered)
         self.set_link(self._current_link_uri())
         self._update_channel_guidance()
 
@@ -381,8 +412,10 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
             self._read_radio_settings()
         if kind == LinkKind.NONE:
             self._show_status(None)
+            self._show_remembered(None)
         else:
             self._read_status()
+            self._read_remembered()
         self.linkBanner.setVisible(not usb)
         if not usb:
             self.linkBannerLabel.setText(LINK_BANNER_TEXTS[kind])
@@ -478,35 +511,41 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
         self._update_connect_button()
         self._fit_size()
 
+    def _manual_texts(self):
+        return tuple(edit.text().strip() for edit in (self.ipAddressEdit, self.netmaskEdit, self.gatewayEdit,
+                                                      self.dnsEdit))
+
     def _manual_address_ready(self):
-        """Whether the address that was typed can be used, which it can when it is not set by hand"""
+        """Whether the address that was typed can be used, which it can when it is not set by hand. The gateway and the
+        DNS server are not needed."""
         if self._address_mode() != AddressMode.MANUAL:
             return True
-        address, netmask, gateway = (edit.text().strip() for edit in
-                                     (self.ipAddressEdit, self.netmaskEdit, self.gatewayEdit))
-        return bool(address and netmask and gateway) and manual_address_problem(address, netmask, gateway) is None
+        address, netmask, gateway, dns = self._manual_texts()
+        return bool(address and netmask) and manual_address_problem(address, netmask, gateway, dns) is None
 
     def _update_manual_hint(self, *_):
         problem = None
         if self._address_mode() == AddressMode.MANUAL:
-            problem = manual_address_problem(*(edit.text().strip() for edit in
-                                               (self.ipAddressEdit, self.netmaskEdit, self.gatewayEdit)))
+            problem = manual_address_problem(*self._manual_texts())
         self._set_label(self.manualHintLabel, problem or '')
 
     def _on_create_clicked(self):
-        # TODO: create the network through cf.wifi, when the firmware can
-        logger.info('Create network [%s] on channel [%s]', self.createNameEdit.text(),
-                    self.createChannelCombo.currentData())
-        self._last_setup = ('create', self.createNameEdit.text())
-        self._clear_passwords()
-        self._set_hint(NOT_AVAILABLE_HINT)
+        name = self.createNameEdit.text()
+        is_open = self.createSecurityCombo.currentIndex() == 1
+        password = '' if is_open else self.createPasswordEdit.text()
+        if self._joining or not name:
+            return
+        channel = self.createChannelCombo.currentData()
+        # Never log the password
+        logger.info('Create network [%s] on channel [%s]', name, channel)
+        self._start(access_point(name, password, channel), 'create')
 
     def _update_create_button(self):
         is_open = self.createSecurityCombo.currentIndex() == 1
         self.createPasswordEdit.setEnabled(not is_open)
         self.createPasswordLabel.setEnabled(not is_open)
         password_ok = is_open or len(self.createPasswordEdit.text()) >= PASSWORD_MIN_LENGTH
-        self.createButton.setEnabled(bool(self.createNameEdit.text()) and password_ok)
+        self.createButton.setEnabled(bool(self.createNameEdit.text()) and password_ok and not self._joining)
 
     def _on_scan_clicked(self):
         if self._scanning or self._joining:
@@ -547,29 +586,40 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
         password = self.passwordEdit.text()
         if self._joining or not name:
             return
+        static = None
         if self._address_mode() == AddressMode.MANUAL:
-            # TODO: send the address, netmask and gateway through cf.wifi, when the firmware can
-            logger.info('Connect clicked with a manual address, not possible yet')
-            self._clear_passwords()
-            self._set_hint(MANUAL_NOT_AVAILABLE_HINT)
-            return
+            address, netmask, gateway, dns = self._manual_texts()
+            static = StaticAddress(address, netmask, gateway, dns)
         # Never log the password
         logger.info('Connect clicked for network [%s]', name)
-        self._last_setup = ('join', name)
+        self._start(station(name, password, static), 'join')
+
+    def _start(self, setup, kind):
+        """Set the deck up and bring the network up, in a thread as it takes seconds"""
+        self._last_setup = (kind, setup.ssid)
+        remember = self.rememberCheck.isChecked()
         # The password is not kept in the dialog after it has been handed on
         self._clear_passwords()
         self._joining = True
+        self._remember_result = ''
         self._update_busy()
-        self._set_hint(CONNECTING_HINT % name)
-        threading.Thread(target=self._join, args=(name, password), name='wifi-join', daemon=True).start()
+        self._set_hint(CONNECTING_HINT % setup.ssid)
+        threading.Thread(target=self._join, args=(setup, remember), name='wifi-join', daemon=True).start()
 
-    def _join(self, name, password):
-        """Tell the deck the network and join it, in a thread as it takes seconds"""
+    def _join(self, setup, remember):
+        """Tell the deck the network and join it, and remember it, in a thread as it takes seconds"""
         try:
             wifi = self._wifi_factory()
             if wifi is None:
                 raise CameraDeckError('unavailable', 'No camera deck with Wifi found on this Crazyflie')
-            self._join_finished_signal.emit(wifi.join(name, password), '')
+            status = wifi.start(setup)
+            if remember:
+                try:
+                    wifi.remember(setup)
+                    self._remember_result = 'ok'
+                except CameraDeckError as e:
+                    self._remember_result = e.message
+            self._join_finished_signal.emit(status, '')
         except CameraDeckError as e:
             self._join_finished_signal.emit(None, e.message)
         except Exception:
@@ -583,8 +633,18 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
             self._set_hint(JOIN_FAILED_HINT % error)
             return
         self._show_status(status)
-        name = status.ssid or (self._last_setup or ('', ''))[1]
-        self._set_hint(JOINED_HINT % (name, status.ip))
+        kind, name = self._last_setup or ('join', '')
+        name = status.ssid or name
+        if kind == 'create':
+            hint = SETUP_CREATED_HINT % name
+        else:
+            hint = JOINED_HINT % (name, status.ip)
+        if self._remember_result == 'ok':
+            hint += REMEMBERED_HINT
+            self._read_remembered()
+        elif self._remember_result:
+            hint += NOT_REMEMBERED_HINT % self._remember_result
+        self._set_hint(hint)
 
     def _on_disconnect_clicked(self):
         self.disconnectButton.setEnabled(False)
@@ -605,6 +665,10 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
 
     def _on_leave_finished(self, status, error):
         self.disconnectButton.setEnabled(True)
+        self.forgetButton.setEnabled(True)
+        if error == 'FORGOT':
+            self._set_hint(FORGOT_HINT)
+            return
         if error:
             self._set_hint('Could not disconnect: %s' % error)
             return
@@ -632,19 +696,69 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
     def _show_status(self, status):
         """Show what the Wifi of the deck is doing, None when it is not known"""
         state = status.state if status is not None else 'disconnected'
+        own = status is not None and status.mode == 'access_point'
         if state == 'got_ip':
-            self.set_status('Connected to %s' % (status.ssid or 'a network'), True)
+            if own:
+                self.set_status('Network %s is running' % (status.ssid or 'of the camera deck'), True)
+            else:
+                self.set_status('Connected to %s' % (status.ssid or 'a network'), True)
         elif state in ('connecting', 'connected'):
-            self.set_status('Connecting...')
+            self.set_status('Starting the network...' if own else 'Connecting...')
+        elif state == 'failed':
+            # The deck keeps trying to join, until it is told to stop
+            self.set_status('Not connected, trying again')
+            if status.reason and not self._joining:
+                self._set_hint(status.reason)
         else:
             self.set_status('Not Connected')
-        self.disconnectButton.setVisible(state in ('got_ip', 'connecting', 'connected'))
+        self.disconnectButton.setVisible(state in ('got_ip', 'connecting', 'connected', 'failed'))
         self._fit_size()
+
+    # ---- the network that is remembered in the Crazyflie
+
+    def _read_remembered(self):
+        threading.Thread(target=self._remembered, name='wifi-remembered', daemon=True).start()
+
+    def _remembered(self):
+        try:
+            wifi = self._wifi_factory()
+            if wifi is not None:
+                self._remembered_read_signal.emit(wifi.remembered())
+        except Exception:
+            logger.debug('Could not look for a remembered network', exc_info=True)
+
+    def _show_remembered(self, remembered):
+        """Show the network that is remembered, a Remembered or None"""
+        self.rememberedLabel.setVisible(remembered is not None)
+        self.forgetButton.setVisible(remembered is not None)
+        if remembered is not None:
+            self.rememberedLabel.setText(REMEMBERED_TEXT % (remembered.ssid, ' (network of the deck)'
+                                                            if remembered.access_point else ''))
+        self._fit_size()
+
+    def _on_forget_clicked(self):
+        self.forgetButton.setEnabled(False)
+        threading.Thread(target=self._forget, name='wifi-forget', daemon=True).start()
+
+    def _forget(self):
+        try:
+            wifi = self._wifi_factory()
+            if wifi is None:
+                raise CameraDeckError('unavailable', 'No camera deck with Wifi found on this Crazyflie')
+            wifi.forget()
+            self._remembered_read_signal.emit(wifi.remembered())
+            self._leave_finished_signal.emit(None, 'FORGOT')
+        except CameraDeckError as e:
+            self._leave_finished_signal.emit(None, e.message)
+        except Exception:
+            logger.exception('Forgetting the network failed')
+            self._leave_finished_signal.emit(None, 'The network could not be forgotten.')
 
     def _update_busy(self):
         """The buttons that start something are off while something is going on"""
         self.scanButton.setEnabled(not self._scanning and not self._joining)
         self._update_connect_button()
+        self._update_create_button()
 
     def set_setup_result(self, success, reason=None):
         """Show how setting up the Wifi went. The reason is the one the deck reports for a failure,

@@ -35,21 +35,25 @@ Remove it together with the dev panel before merging, or keep it with the tests.
 The gains and the auto exposure settings follow the firmware of December 2026 (camera.gain_*, camera.auto_exposure_*).
 """
 
+import ipaddress
 import struct
 import time
 from ipaddress import IPv4Address
 from types import SimpleNamespace
 
-from cflib.crazyflie.apiservice import ApiserviceErrorCode, EndpointError, ValueType
-from cflib.crazyflie.apiservice_codec import TypedValue, build_set, check_script_name, encode_step
+from cflib.crazyflie.apiservice import ApiserviceErrorCode, EndpointError, TrustedLinkRequiredError, ValueType
+from cflib.crazyflie.apiservice_codec import (NO_ARG, MessageKind, Step, TypedValue, build_cmd, build_set,
+                                              check_script_name, encode_step)
 from cflib.crazyflie.apiservice_storage import ScriptInfo, StoreFullError, TargetOfflineError
 from cflib.crazyflie.camera import Camera, CameraFraming, Factor, Rect
 from cflib.crazyflie.wifi import (AccessPoint, IpInfo, WifiAuth, WifiConnectError, WifiFailReason, WifiScanError,
                                   WifiState)
 
 from cfclient.utils.camera_deck import (AE_PERIODS_MAX, AE_PERIODS_MIN, AE_RANGE_MAX, AE_SPEED_MAX, AE_ZONE_COUNT,
-                                        AE_ZONE_WEIGHT_MAX, DEFAULT_FRAMING, ENDPOINT_PATH, EXPOSURE_MAX_US,
-                                        GAIN_ANALOG_MAX, GAIN_ANALOG_MIN, GAIN_DIGITAL_VALUES, GAIN_MAX_RAW, CameraDeck,
+                                        AE_ZONE_WEIGHT_MAX, AWB_FINE_SPEED_MAX, AWB_MIN_BRIGHTNESS_MAX,
+                                        AWB_TOLERANCE_MAX, DEFAULT_FRAMING, ENDPOINT_PATH, EXPOSURE_MAX_US,
+                                        GAIN_ANALOG_MAX, GAIN_ANALOG_MIN, GAIN_DIGITAL_VALUES, GAIN_MAX_RAW,
+                                        NOISE_REDUCTION_STRENGTH_MAX, SHARPNESS_MAX, CameraDeck,
                                         check_framing)
 
 __author__ = 'Bitcraze AB'
@@ -93,7 +97,7 @@ class FakeCameraEndpoint:
     exposure is in sensor rows (16 bit), like in the first firmware, and not in microseconds (32 bit): the client
     has to refuse to use it then.
 
-    The Wifi of the deck is in FakeWifi, which keeps the name of the network in 'wifi.ssid' of this endpoint.
+    The Wifi of the deck is in FakeWifi.
     """
 
     def __init__(self, without=(), exposure_rows=False):
@@ -122,10 +126,23 @@ class FakeCameraEndpoint:
             'camera.anti_flicker_force_min': False,
             'camera.max_frame_rate': 65535,
             'camera.auto_white_balance': True,
-            'camera.red_gain': 0x188,
-            'camera.blue_gain': 0x171,
-            'wifi.ssid': b'',
-        }
+            'camera.white_balance_red_gain': 0x188,
+            'camera.white_balance_blue_gain': 0x171,
+            'camera.auto_white_balance_speed': 120,
+            'camera.auto_white_balance_fine_speed': 2,
+            'camera.auto_white_balance_tolerance': 0,
+            'camera.auto_white_balance_min_brightness': 5,
+            'camera.auto_white_balance_max_brightness': 208,
+            'camera.auto_white_balance_scene_color': bytes((96, 128, 80)),
+            'camera.color_matrix': struct.pack('<9h', 77, 150, 29, -129, -255, 384, 384, -321, -63),
+            'camera.saturation': 128,
+            'camera.sharpness': 128,
+            'camera.noise_reduction': True,
+            'camera.noise_reduction_strength': 18,
+            'camera.gamma': bytes((0, 31, 45, 63, 78, 90, 110, 126, 142, 156, 180, 201, 221, 238, 255)),
+            'camera.lens_shading': False,
+            'camera.lens_shading_gains': bytes(16),
+                    }
         self._state['camera.frame_rate'] = 0
         self._types = {
             'camera.color': ValueType.BOOL,
@@ -149,9 +166,22 @@ class FakeCameraEndpoint:
             'camera.max_frame_rate': ValueType.U16,
             'camera.frame_rate': ValueType.U16,
             'camera.auto_white_balance': ValueType.BOOL,
-            'camera.red_gain': ValueType.U16,
-            'camera.blue_gain': ValueType.U16,
-            'wifi.ssid': ValueType.BYTES,
+            'camera.white_balance_red_gain': ValueType.U16,
+            'camera.white_balance_blue_gain': ValueType.U16,
+            'camera.auto_white_balance_speed': ValueType.U8,
+            'camera.auto_white_balance_fine_speed': ValueType.U8,
+            'camera.auto_white_balance_tolerance': ValueType.U8,
+            'camera.auto_white_balance_min_brightness': ValueType.U8,
+            'camera.auto_white_balance_max_brightness': ValueType.U8,
+            'camera.auto_white_balance_scene_color': ValueType.BYTES,
+            'camera.color_matrix': ValueType.BYTES,
+            'camera.saturation': ValueType.U8,
+            'camera.sharpness': ValueType.U16,
+            'camera.noise_reduction': ValueType.BOOL,
+            'camera.noise_reduction_strength': ValueType.U8,
+            'camera.gamma': ValueType.BYTES,
+            'camera.lens_shading': ValueType.BOOL,
+            'camera.lens_shading_gains': ValueType.BYTES,
         }
 
     def is_ready(self, timeout=None):
@@ -196,9 +226,14 @@ class FakeCameraEndpoint:
             'camera.auto_exposure_speed': self._set_ae_speed,
             'camera.auto_exposure_zone_weights': self._set_ae_zones,
             'camera.auto_exposure_max_periods': self._set_ae_periods,
-            'camera.red_gain': self._set_gain,
-            'camera.blue_gain': self._set_gain,
-            'camera.auto_white_balance': self._set_plain,
+            'camera.white_balance_red_gain': self._set_gain,
+            'camera.white_balance_blue_gain': self._set_gain,
+            'camera.auto_white_balance_scene_color': self._set_read_only,
+            'camera.auto_white_balance_fine_speed': self._limited(AWB_FINE_SPEED_MAX),
+            'camera.auto_white_balance_tolerance': self._limited(AWB_TOLERANCE_MAX),
+            'camera.auto_white_balance_min_brightness': self._limited(AWB_MIN_BRIGHTNESS_MAX),
+            'camera.sharpness': self._limited(SHARPNESS_MAX),
+            'camera.noise_reduction_strength': self._limited(NOISE_REDUCTION_STRENGTH_MAX),
         }.get(path, self._set_plain)
         setter(path, value)
 
@@ -226,6 +261,13 @@ class FakeCameraEndpoint:
 
     def _set_plain(self, path, value):
         self._state[path] = value
+
+    def _limited(self, high):
+        def setter(path, value):
+            if value > high:
+                raise _error(ApiserviceErrorCode.INVALID_VALUE, '%s max %d' % (path, high))
+            self._state[path] = value
+        return setter
 
     def _set_framing(self, path, value):
         if len(value) != FRAMING_BYTES:
@@ -314,7 +356,14 @@ class FakeScript:
         if self.size + len(encoded) > self._storage.max_script_size:
             raise EndpointError(ApiserviceErrorCode.INVALID_VALUE, 'the script is too long')
         self.size += len(encoded)
-        self.steps.append((path, value, value_type))
+        self.steps.append((MessageKind.SET, path, value, value_type, secret))
+
+    def cmd(self, path, arg=NO_ARG, arg_type=None, *, secret=False):
+        encoded = encode_step(build_cmd(0, path, arg, arg_type))
+        if self.size + len(encoded) > self._storage.max_script_size:
+            raise EndpointError(ApiserviceErrorCode.INVALID_VALUE, 'the script is too long')
+        self.size += len(encoded)
+        self.steps.append((MessageKind.CMD, path, arg, arg_type, secret))
 
     def commit(self, timeout=None):
         self._storage.write(self.name, self.steps, self.size)
@@ -334,7 +383,7 @@ class FakeStorage:
 
     SCRIPT_OVERHEAD = 8
 
-    def __init__(self, endpoint, slots=8, budget=1024, max_script_size=180):
+    def __init__(self, endpoint, slots=8, budget=1024, max_script_size=1024):
         self._endpoint = endpoint
         self.slots = slots
         self.budget = budget
@@ -379,12 +428,20 @@ class FakeStorage:
         script.set(path, value, value_type)
         script.commit()
 
+    def read(self, target, name='', timeout=None):
+        """The steps of a script, the values of secret ones as None like the Crazyflie gives them"""
+        steps = self._scripts.get(name, ([], 0))[0]
+        return [Step(kind, path, None if secret else value, secret, value_type)
+                for kind, path, value, value_type, secret in steps]
+
     def replay(self):
         """Run the scripts in the order of their names, as the Crazyflie does when the deck comes up. A script stops
         at its first step that fails. Returns the names of the steps that failed."""
         failed = []
         for name in sorted(self._scripts):
-            for path, value, value_type in self._scripts[name][0]:
+            for kind, path, value, value_type, _ in self._scripts[name][0]:
+                if kind != MessageKind.SET:
+                    continue
                 try:
                     self._endpoint.set(path, value, value_type)
                 except EndpointError:
@@ -401,11 +458,46 @@ class FakeCrazyflie:
         self.storage = FakeStorage(endpoint)
         self.apiservice = SimpleNamespace(endpoint=lambda path, timeout=None: endpoint, storage=self.storage)
         self.camera = Camera(self)
+        self.link_uri = 'usb://0'
 
 
 def fake_deck(endpoint=None):
     """A CameraDeck of the client over cf.camera of cflib over a fake endpoint"""
-    return CameraDeck(FakeCrazyflie(endpoint or FakeCameraEndpoint()).camera)
+    cf = FakeCrazyflie(endpoint or FakeCameraEndpoint())
+    return CameraDeck(cf.camera, cf.storage)
+
+
+class FakeContract:
+    """A contract of the Crazyflie (ContractBinding of cflib) on the fake Wifi: the settings it has were set, and the
+    ones it has not were not. The paths of the namespace are relative, like cflib has them."""
+
+    def __init__(self, wifi, namespace, values):
+        self._wifi = wifi
+        self.namespace = namespace
+        self.values = dict(values)
+        self.endpoint = SimpleNamespace(path=ENDPOINT_PATH)
+
+    def path(self, path):
+        return '%s.%s' % (self.namespace, path)
+
+    def get(self, path, timeout=None):
+        if path == 'password':
+            raise EndpointError(ApiserviceErrorCode.OPERATION_NOT_SUPPORTED, 'password is write only')
+        return self.values[path]
+
+    def set(self, path, value, value_type=None, timeout=None, *, stored=False, secret=False):
+        self._wifi.check_trusted()
+        self._wifi.calls.append(('set', path))
+        self.values[path] = value
+
+
+class FakeContracts:
+    """What camera_wifi.Contracts is on a Crazyflie: the contracts of the fake Wifi, and a store for the scripts"""
+
+    def __init__(self, wifi):
+        self.wifi = FakeContract(wifi, 'wifi', {'mode': 0, 'ssid': b'', 'ap_channel': 6, 'fail_reason': 0})
+        self.network = FakeContract(wifi, 'network', {'ipv4.mode': 1})
+        self.storage = FakeStorage(None)
 
 
 class FakeWifi:
@@ -423,8 +515,12 @@ class FakeWifi:
     NO_ADDRESS = IpInfo(*[IPv4Address('0.0.0.0')] * 4)
 
     def __init__(self, endpoint=None, access_points=DEFAULT_ACCESS_POINTS, passwords=None, scan_fails=False,
-                 scan_seconds=0.15, join_seconds=0.2, join_state=None):
+                 scan_seconds=0.15, join_seconds=0.2, join_state=None, has_address=False, trusted=True):
         self.endpoint = endpoint
+        self.trusted = trusted
+        self.contracts = FakeContracts(self)
+        self._has_address = has_address
+        self._access_point = False
         self._access_points = list(access_points)
         self._passwords = dict(passwords or {})
         self._scan_fails = scan_fails
@@ -435,8 +531,16 @@ class FakeWifi:
         self._password = ''
         self.calls = []
 
+    def check_trusted(self):
+        """The Crazyflie only takes a change of the Wifi over USB"""
+        if not self.trusted:
+            raise TrustedLinkRequiredError(ApiserviceErrorCode.ACCESS_DENIED, 'needs a trusted link')
+
     def scan(self, timeout=15.0):
+        self.check_trusted()
         self.calls.append(('scan',))
+        if self._access_point:
+            raise _error(ApiserviceErrorCode.COMMAND_REJECTED, 'the deck runs an AP')
         if self._scan_seconds > timeout:
             time.sleep(timeout)
             raise TimeoutError('The scan did not finish within %s s' % timeout)
@@ -450,6 +554,7 @@ class FakeWifi:
 
     def set_credentials(self, ssid, password):
         # The password is not recorded, like on the deck, which never gives it back
+        self.check_trusted()
         self.calls.append(('set_credentials', ssid))
         ssid = ssid.encode('utf-8') if isinstance(ssid, str) else bytes(ssid)
         if not 1 <= len(ssid) <= 32:
@@ -457,19 +562,45 @@ class FakeWifi:
         if password and not 8 <= len(password) <= 63:
             raise _error(ApiserviceErrorCode.INVALID_VALUE, 'password must be empty or 8 to 63 bytes')
         self._ssid, self._password = ssid, password
-        if self.endpoint is not None:
-            self.endpoint._state['wifi.ssid'] = ssid
+        self.contracts.wifi.values['ssid'] = ssid
 
     def connect(self, timeout=30.0):
+        self.check_trusted()
         self.calls.append(('connect',))
+        wifi, network = self.contracts.wifi.values, self.contracts.network.values
+        self._ssid = wifi['ssid']
+        self._password = wifi.get('password', self._password)
         if not self._ssid:
             raise _error(ApiserviceErrorCode.COMMAND_REJECTED, 'no SSID set')
+        access_point = wifi['mode'] == 1
+        # The checks the deck makes of the settings together
+        if network['ipv4.mode'] == 1 and access_point:
+            raise _error(ApiserviceErrorCode.COMMAND_REJECTED, 'auto needs a DHCP server on the network')
+        if network['ipv4.mode'] == 3 and not access_point:
+            raise _error(ApiserviceErrorCode.COMMAND_REJECTED, 'server mode needs an access point')
+        if network['ipv4.mode'] in (2, 3):
+            if not network.get('ipv4.static_prefix_len'):
+                raise _error(ApiserviceErrorCode.COMMAND_REJECTED, 'no prefix length set')
+            address = ipaddress.IPv4Address(network['ipv4.static_address'])
+            subnet = ipaddress.IPv4Network('%s/%d' % (address, network['ipv4.static_prefix_len']), strict=False)
+            if address in (subnet.network_address, subnet.broadcast_address):
+                raise _error(ApiserviceErrorCode.COMMAND_REJECTED, 'the address is not a host address')
+            gateway = ipaddress.IPv4Address(network.get('ipv4.static_gateway', b'\0\0\0\0'))
+            if int(gateway) and (gateway not in subnet or gateway == address):
+                raise _error(ApiserviceErrorCode.COMMAND_REJECTED, 'the gateway is not in the subnet')
         self._state = WifiState.CONNECTING
+        self._has_address = False
         if self._join_seconds > timeout:
             time.sleep(timeout)
             self._state = WifiState.DISCONNECTED
             raise TimeoutError('No IP address within %s s' % timeout)
         time.sleep(self._join_seconds)
+        self._access_point = access_point
+        if access_point:
+            self._state, self._has_address = WifiState.CONNECTED, True
+            self._address = IpInfo(IPv4Address(network['ipv4.static_address']), IPv4Address('255.255.255.0'),
+                                   IPv4Address('0.0.0.0'), IPv4Address('0.0.0.0'))
+            return self._address.ip
         known = [ap for ap in self._access_points if ap[0].encode() == self._ssid]
         reason = None
         if not known:
@@ -479,17 +610,30 @@ class FakeWifi:
             if self._password != needed:
                 reason = WifiFailReason.AUTHENTICATION_FAILED
         if reason is not None:
-            self._state = WifiState.DISCONNECTED       # the real one stops the join after a failure
+            self._state = WifiState.FAILED     # the real one keeps retrying until it is told to disconnect
+            self.contracts.wifi.values['fail_reason'] = int(reason)
             raise WifiConnectError(reason)
-        self._state = WifiState.GOT_IP
-        return self.IP_INFO.ip
+        self._state, self._has_address = WifiState.CONNECTED, True
+        if network['ipv4.mode'] == 2:
+            self._address = IpInfo(IPv4Address(network['ipv4.static_address']),
+                                   IPv4Address(ipaddress.IPv4Network(
+                                       '0.0.0.0/%d' % network['ipv4.static_prefix_len']).netmask),
+                                   IPv4Address(network['ipv4.static_gateway']), IPv4Address(network['ipv4.static_dns']))
+        else:
+            self._address = self.IP_INFO
+        return self._address.ip
 
     def disconnect(self):
+        self.check_trusted()
         self.calls.append(('disconnect',))
         self._state = WifiState.DISCONNECTED
+        self._has_address = False
+        self._access_point = False
 
     def state(self):
         return self._state
 
     def ip_info(self):
-        return self.IP_INFO if self._state == WifiState.GOT_IP else self.NO_ADDRESS
+        if self._state != WifiState.CONNECTED or not self._has_address:
+            return self.NO_ADDRESS
+        return getattr(self, '_address', self.IP_INFO)

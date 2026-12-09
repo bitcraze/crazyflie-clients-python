@@ -31,8 +31,8 @@ Keeping the settings of the camera deck: applying a set of settings, storing it 
 each time the deck comes up, and going back to the defaults. It has no Qt in it.
 
 The Crazyflie keeps scripts of steps in its EEPROM and runs them when the deck comes up (API storage, see cflib). The
-store is small, 8 scripts of at most 180 bytes, and a step carries the whole path of its setting, so the settings are
-split into a few scripts of ours, named 'cfc.1_view' and so on:
+store is small, 8 scripts and 1 to 2 kB, and a step carries the whole path of its setting, so the settings are split
+into a few scripts of ours, named 'cfc.1_view' and so on:
 
  * Settings that depend on each other are in one script, in the order they must be set: a script stops at the first
    step that fails. The exposure and the gains of the manual mode are only stored when the mode is manual, the deck
@@ -41,8 +41,10 @@ split into a few scripts of ours, named 'cfc.1_view' and so on:
    and so depends on it, and the tuning of auto exposure goes before the mode, as the deck takes it in any mode but
    is known to take it in auto.
  * Only what is not the default is stored, so a setting that was never touched follows the firmware.
+ * An older Crazyflie firmware takes only 180 bytes in a script, a script that is larger is split in parts there.
 
-The Wifi of the deck is not in it, the deck keeps the credentials in its RAM only.
+The Wifi of the deck is not in it. A network can be remembered in a script of its own, see camera_wifi.py, which the
+settings leave alone.
 """
 
 import logging
@@ -52,8 +54,8 @@ from cflib.crazyflie.apiservice import ApiserviceError, UnknownEndpointError
 from cflib.crazyflie.apiservice_storage import (ScriptNotFoundError, StoreFullError, StoreVersionError,
                                                 TargetOfflineError)
 
-from cfclient.utils.camera_deck import (AE_DEFAULTS, DEFAULT_FRAMING, ENDPOINT_PATH, SETTINGS, CameraDeckError,
-                                        _translate)
+from cfclient.utils.camera_deck import (AE_DEFAULTS, DEFAULT_FRAMING, ENDPOINT_PATH, PICTURE_DEFAULTS, SETTINGS,
+                                        WIFI_SCRIPT, CameraDeckError, _translate)
 
 __author__ = 'Bitcraze AB'
 __all__ = ['DEFAULTS', 'GROUPS', 'SCRIPT_PREFIX', 'SETTING_NAMES', 'ApplyResult', 'StoreStatus', 'apply_values',
@@ -71,6 +73,9 @@ GROUPS = (
     ('4_exposure', ('auto_exposure', 'exposure_time', 'gain', 'gain_digital')),
     ('5_flicker', ('anti_flicker', 'anti_flicker_force_min', 'max_frame_rate')),
     ('6_white', ('auto_white_balance', 'wb_gain_red', 'wb_gain_blue')),
+    ('7_white_tuning', ('awb_speed', 'awb_fine_speed', 'awb_tolerance', 'awb_min_brightness', 'awb_max_brightness')),
+    ('8_picture', ('saturation', 'sharpness', 'noise_reduction', 'noise_reduction_strength', 'lens_shading',
+                   'lens_shading_gains', 'color_matrix', 'gamma')),
 )
 SETTING_NAMES = tuple(name for _, names in GROUPS for name in names)
 
@@ -85,8 +90,6 @@ ONLY_WHEN = {
 
 # What a camera deck starts with, for going back to it. The settings of the manual modes are not in it: the modes are
 # automatic, which picks them.
-# TODO(hardware test): the values besides the auto exposure ones are from the firmware's behavior as seen so far, check
-# them on a deck that has just been switched on
 DEFAULTS = {
     'framing': DEFAULT_FRAMING,
     'mirror': False,
@@ -99,6 +102,7 @@ DEFAULTS = {
     'auto_white_balance': True,
 }
 DEFAULTS.update(AE_DEFAULTS)
+DEFAULTS.update(PICTURE_DEFAULTS)
 
 
 class StoreStatus(namedtuple('StoreStatus', 'ours foreign free')):
@@ -193,7 +197,8 @@ def _store_call(function, *args):
 
 
 def _is_ours(info):
-    return info.target == ENDPOINT_PATH and info.name.startswith(SCRIPT_PREFIX)
+    # The Wifi network that is remembered has its own script, which is not for the settings to replace
+    return info.target == ENDPOINT_PATH and info.name.startswith(SCRIPT_PREFIX) and info.name != WIFI_SCRIPT
 
 
 def store_status(deck):
@@ -202,7 +207,8 @@ def store_status(deck):
     scripts = _store_call(storage.scripts)
     free = _store_call(storage.free)
     return StoreStatus([i for i in scripts if _is_ours(i)],
-                       [i for i in scripts if i.target == ENDPOINT_PATH and not _is_ours(i)], free)
+                       [i for i in scripts if i.target == ENDPOINT_PATH and not _is_ours(i) and i.name != WIFI_SCRIPT],
+                       free)
 
 
 def _delete(deck, infos):
@@ -218,10 +224,12 @@ def save_to_store(deck, values):
     that the deck does not come up with a part of the settings."""
     _delete(deck, store_status(deck).ours)
     try:
-        for name, items in groups_of(values, only_changes=True):
-            with _store_script(deck, name) as script:
-                for setting, value in items:
-                    deck.record(script, setting, value)
+        limit = _store_call(deck.storage.max_script)
+        for group, items in groups_of(values, only_changes=True):
+            for name, part in _parts(deck, group, items, limit):
+                with _store_script(deck, name) as script:
+                    for setting, value in part:
+                        deck.record(script, setting, value)
     except ApiserviceError as e:
         _remove_what_was_written(deck)
         raise _translate_store(e)
@@ -229,6 +237,21 @@ def save_to_store(deck, values):
         _remove_what_was_written(deck)
         raise
     return store_status(deck)
+
+
+def _parts(deck, name, items, limit):
+    """The items of a script, in as many scripts as it takes for each to be at most limit bytes:
+    [(name, [(setting, value)])]. The names of the parts sort in the order the parts must run."""
+    parts, size = [], 0
+    for setting, value in items:
+        probe = _store_script(deck, name)       # never written, only for the size of the step
+        deck.record(probe, setting, value)
+        if not parts or size + probe.size > limit:
+            parts.append([])
+            size = 0
+        parts[-1].append((setting, value))
+        size += probe.size
+    return [(name if index == 0 else '%s.%d' % (name, index + 1), part) for index, part in enumerate(parts)]
 
 
 def _remove_what_was_written(deck):
@@ -239,7 +262,7 @@ def _remove_what_was_written(deck):
 
 
 def _store_script(deck, name):
-    return _store_call(deck.camera.stored, name)
+    return _store_call(deck.stored, name)
 
 
 def reset_to_defaults(deck, remove_foreign=False):

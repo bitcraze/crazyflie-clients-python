@@ -37,7 +37,8 @@ def collect(wifi_state_changes, wifi=None, wait=0.3):
     QApplication.instance() or QApplication([])
     endpoint = FakeCameraEndpoint()
     if wifi is None:
-        wifi = CameraWifi(FakeWifi(endpoint, scan_seconds=0.01, join_seconds=0.01), endpoint)
+        fake = FakeWifi(scan_seconds=0.01, join_seconds=0.01)
+        wifi = CameraWifi(fake, fake.contracts)
     controller = CameraDeckController()
     said = []
     controller.wifiStatusChanged.connect(said.append)
@@ -67,10 +68,9 @@ class ControllerTest(unittest.TestCase):
 
 class JoiningTest(unittest.TestCase):
     def test_the_status_stays_joining_for_the_whole_join(self):
-        endpoint = FakeCameraEndpoint()
         # A deck that reports 'disconnected' in the middle of the attempt, as the real one does
-        fake = FakeWifi(endpoint, scan_seconds=0.01, join_seconds=1.0, join_state=camera_wifi.WifiState.CONNECTED)
-        wifi = CameraWifi(fake, endpoint)
+        fake = FakeWifi(scan_seconds=0.01, join_seconds=1.0, join_state=camera_wifi.WifiState.CONNECTED)
+        wifi = CameraWifi(fake, fake.contracts)
         said = collect([lambda w: threading.Thread(target=w.join, args=('QuatroGansos', FakeWifi.PASSWORD)).start()],
                        wifi=wifi, wait=1.5)
         states = [s.state for s in said]
