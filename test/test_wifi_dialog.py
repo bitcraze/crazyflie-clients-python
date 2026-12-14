@@ -32,6 +32,16 @@ def ap(ssid, rssi, channel=1, security=3):
     return AccessPoint(ssid, rssi, channel, security, bytes(6))
 
 
+class DictConfig(dict):
+    """The client's Config, with get and set, without the user's real configuration"""
+
+    def get(self, key):
+        return self[key]
+
+    def set(self, key, value):
+        self[key] = value
+
+
 def wait_for(condition, seconds=3.0):
     end = time.time() + seconds
     while time.time() < end:
@@ -55,7 +65,7 @@ class NetworksFromScanTest(unittest.TestCase):
 
 
 class ScanButtonTest(unittest.TestCase):
-    def dialog(self, link='usb://0', ssid=None, **wifi_arguments):
+    def dialog(self, link='usb://0', ssid=None, config=None, country=None, **wifi_arguments):
         helper = MagicMock()
         helper.cf.link_uri = link
         helper.cf.is_connected.return_value = True
@@ -63,8 +73,11 @@ class ScanButtonTest(unittest.TestCase):
         if ssid is not None:
             # Before the dialog is made: it reads the status in a thread as soon as it has a link
             self.fake.contracts.wifi.values['ssid'] = ssid
+        if country is not None:
+            self.fake.contracts.wifi.values['country'] = country
         wifi = CameraWifi(self.fake, self.fake.contracts)
-        dialog = WifiCameraDialog(helper, wifi_factory=lambda: wifi)
+        self.config = config if config is not None else DictConfig(wifi_country='')
+        dialog = WifiCameraDialog(helper, wifi_factory=lambda: wifi, config=self.config)
         dialog.set_link(link)
         return dialog
 
@@ -205,7 +218,8 @@ class JoinTest(unittest.TestCase):
         self.assertIn('192.168.68.126', dialog.statusHintLabel.text())
         self.assertEqual(dialog.statusLabel.text(), 'Connected to QuatroGansos')
         self.assertFalse(dialog.disconnectButton.isHidden())
-        self.assertTrue(dialog.scanButton.isEnabled())
+        # On a network the deck must not scan, it can stop answering
+        self.assertFalse(dialog.scanButton.isEnabled())
         self.assertEqual(self.fake.calls[-1], ('connect',))
         self.assertEqual(self.fake.contracts.wifi.values['ssid'], b'QuatroGansos')
 
@@ -332,6 +346,221 @@ class JoinTest(unittest.TestCase):
         self.assertTrue(wait_for(lambda: not dialog.forgetButton.isHidden()))
 
 
+class CountryTest(unittest.TestCase):
+    ON_13 = [('Near', -30, 6, 3, '00:00:00:00:00:02'), ('Top', -40, 13, 3, '00:00:00:00:00:03')]
+
+    def dialog(self, **arguments):
+        dialog = ScanButtonTest.dialog(self, scan_seconds=0.02, join_seconds=0.05, **arguments)
+        dialog.show()
+        return dialog
+
+    def choose(self, dialog, code):
+        index = dialog.countryCombo.findData(code)
+        dialog.countryCombo.setCurrentIndex(index)
+        dialog.countryCombo.activated.emit(index)
+
+    def channels(self, dialog):
+        return [dialog.createChannelCombo.itemData(i) for i in range(dialog.createChannelCombo.count())]
+
+    def read(self, dialog, code):
+        """Wait for the deck's country to be read"""
+        self.assertTrue(wait_for(lambda: dialog._deck_country == code))
+
+    def test_the_list_has_the_world_first_and_then_the_countries_by_name(self):
+        dialog = self.dialog()
+        texts = [dialog.countryCombo.itemText(i) for i in range(dialog.countryCombo.count())]
+        self.assertEqual(len(texts), 42)
+        self.assertEqual(texts[0], 'World-wide (WW)')
+        self.assertEqual(texts[1:], sorted(texts[1:]))
+        self.assertIn('Sweden (SE)', texts)
+
+    def test_a_deck_on_the_world_says_what_that_leaves_out(self):
+        dialog = self.dialog()
+        self.read(dialog, 'WW')
+        self.assertEqual(dialog.countryCombo.currentData(), 'WW')
+        self.assertIn('12 and 13', dialog.countryHintLabel.text())
+        self.assertEqual(self.channels(dialog), list(range(1, 12)))
+
+    def test_the_list_shows_the_country_of_the_deck(self):
+        dialog = self.dialog(country='SE', config=DictConfig(wifi_country='US'))
+        self.read(dialog, 'SE')
+        self.assertEqual(dialog.countryCombo.currentData(), 'SE')
+        self.assertFalse(dialog.countryHintLabel.isVisibleTo(dialog))
+        self.assertEqual(self.channels(dialog), list(range(1, 14)))
+
+    def test_a_country_that_is_not_known_is_shown_as_its_code(self):
+        dialog = self.dialog(country='XY')
+        self.read(dialog, 'XY')
+        self.assertEqual(dialog.countryCombo.currentText(), 'XY')
+        self.assertEqual(self.channels(dialog), list(range(1, 12)))
+
+    def test_choosing_a_country_is_kept_and_only_sent_with_the_next_scan(self):
+        dialog = self.dialog(access_points=self.ON_13)
+        self.read(dialog, 'WW')
+        self.choose(dialog, 'SE')
+        self.assertEqual(self.config['wifi_country'], 'SE')
+        self.assertEqual(self.fake.contracts.wifi.values['country'], 'WW')     # nothing sent yet
+        self.assertIn('changes to Sweden', dialog.countryHintLabel.text())
+        dialog.scanButton.click()
+        self.assertTrue(wait_for(lambda: dialog.scanButton.isEnabled()))
+        self.assertEqual(self.fake.contracts.wifi.values['country'], 'SE')
+        self.assertFalse(dialog.countryHintLabel.isVisibleTo(dialog))
+        self.assertTrue(any(b.text().startswith('Top') for b in dialog.findChildren(QPushButton)))
+
+    def test_the_last_choice_is_offered_for_a_deck_on_the_world(self):
+        dialog = self.dialog(config=DictConfig(wifi_country='SE'))
+        self.read(dialog, 'WW')
+        self.assertEqual(dialog.countryCombo.currentData(), 'SE')
+        self.assertIn('last choice', dialog.countryHintLabel.text())
+        self.assertEqual(self.fake.contracts.wifi.values['country'], 'WW')
+
+    def test_the_channels_of_the_own_network_follow_the_country(self):
+        dialog = self.dialog()
+        self.choose(dialog, 'SE')
+        dialog.createChannelCombo.setCurrentIndex(dialog.createChannelCombo.findData(13))
+        self.choose(dialog, 'JP')
+        self.assertEqual(self.channels(dialog), list(range(1, 14)))       # never 14 for its own network
+        self.assertEqual(dialog.createChannelCombo.currentData(), 13)
+        self.choose(dialog, 'US')
+        self.assertEqual(self.channels(dialog), list(range(1, 12)))
+        self.assertNotEqual(dialog.createChannelCombo.currentData(), 13)
+
+    def test_a_network_on_a_channel_the_country_does_not_allow_cannot_be_joined(self):
+        dialog = self.dialog(access_points=self.ON_13)
+        self.choose(dialog, 'SE')
+        dialog.scanButton.click()
+        self.assertTrue(wait_for(lambda: dialog.scanButton.isEnabled()))
+        next(b for b in dialog.findChildren(QPushButton) if b.text().startswith('Top')).click()
+        dialog.passwordEdit.setText(FakeWifi.PASSWORD)
+        self.assertTrue(dialog.connectButton.isEnabled())
+        self.choose(dialog, 'US')
+        self.assertFalse(dialog.connectButton.isEnabled())
+        self.assertIn('not allowed in United States', dialog.joinChannelHintLabel.text())
+        self.assertTrue(any('not allowed in United States' in b.text() for b in dialog.findChildren(QPushButton)))
+
+    def test_connecting_sends_the_country(self):
+        dialog = self.dialog()
+        self.choose(dialog, 'DE')
+        dialog.networkNameEdit.setText('QuatroGansos')
+        dialog.passwordEdit.setText(FakeWifi.PASSWORD)
+        dialog.connectButton.click()
+        self.assertTrue(wait_for(lambda: 'joined' in dialog.statusHintLabel.text()))
+        self.assertEqual(self.fake.contracts.wifi.values['country'], 'DE')
+
+    def test_the_remembered_network_says_its_country(self):
+        dialog = self.dialog()
+        self.choose(dialog, 'SE')
+        dialog.rememberCheck.setChecked(True)
+        dialog.networkNameEdit.setText('QuatroGansos')
+        dialog.passwordEdit.setText(FakeWifi.PASSWORD)
+        dialog.connectButton.click()
+        self.assertTrue(wait_for(lambda: 'Sweden' in dialog.rememberedLabel.text()))
+
+    def test_the_country_can_only_be_changed_over_usb(self):
+        dialog = self.dialog()
+        dialog.set_link('radio://0/80/2M')
+        self.assertFalse(dialog.countryCombo.isEnabled())
+
+    def test_the_next_crazyflie_starts_from_its_own_deck(self):
+        dialog = self.dialog(config=DictConfig(wifi_country='SE'))
+        self.choose(dialog, 'DK')
+        dialog.set_link(None)
+        self.assertEqual(dialog.countryCombo.currentData(), 'DK')        # the last choice
+        self.assertIsNone(dialog._deck_country)
+
+
+class DeckChannelTest(unittest.TestCase):
+    def test_the_channel_the_deck_is_on_is_checked_against_the_radio(self):
+        dialog = ScanButtonTest.dialog(self, scan_seconds=0.02, join_seconds=0.05,
+                                       access_points=[('Near13', -30, 13, 3, '00:00:00:00:00:03')])
+        dialog.show()
+        self.fake.contracts.wifi.values['country'] = 'SE'
+        CameraWifi(self.fake, self.fake.contracts).join('Near13', FakeWifi.PASSWORD, country='SE')
+        dialog.set_radio_settings(80, 2)
+        dialog._read_status()
+        self.assertTrue(wait_for(lambda: dialog._deck_wifi_channel == 13))
+        self.assertIn('Wifi channel 13 may disturb the radio link on radio channel 80',
+                      dialog.statusChannelLabel.text())
+        self.assertIn('exclamation-triangle', dialog.statusChannelLabel.text())
+        CameraWifi(self.fake, self.fake.contracts).leave()
+        dialog._read_status()
+        self.assertTrue(wait_for(lambda: dialog._deck_wifi_channel is None))
+        self.assertFalse(dialog.statusChannelLabel.text())
+
+
+class ScanOnNetworkTest(unittest.TestCase):
+    def test_no_scan_while_the_deck_is_on_a_network_and_again_once_it_left(self):
+        dialog = ScanButtonTest.dialog(self, scan_seconds=0.02, join_seconds=0.02)
+        dialog.show()
+        CameraWifi(self.fake, self.fake.contracts).join('QuatroGansos', FakeWifi.PASSWORD)
+        dialog._read_status()
+        self.assertTrue(wait_for(lambda: not dialog.scanButton.isEnabled()))
+        self.assertIn('Disconnect the camera deck', dialog.scanHintLabel.text())
+        self.assertFalse(dialog.scanHintLabel.isHidden())
+        dialog._on_scan_clicked()
+        self.assertNotIn(('scan',), self.fake.calls)
+        dialog.disconnectButton.click()
+        self.assertTrue(wait_for(lambda: dialog.scanButton.isEnabled()))
+        self.assertTrue(dialog.scanHintLabel.isHidden())
+
+    def test_no_scan_while_the_deck_keeps_trying_to_join(self):
+        dialog = ScanButtonTest.dialog(self, ssid=b'QuatroGansos', join_state=WifiState.FAILED)
+        self.assertTrue(wait_for(lambda: not dialog.scanButton.isEnabled()))
+
+    def test_a_deck_that_does_not_answer_is_said_so(self):
+        from cflib.crazyflie.apiservice import CrazyflieApiserviceError, FirmwareErrno
+        dialog = ScanButtonTest.dialog(self)
+        dialog.show()
+        self.fake.scan = lambda timeout=None: (_ for _ in ()).throw(
+            CrazyflieApiserviceError(FirmwareErrno.ETIMEDOUT, False))
+        dialog.scanButton.click()
+        self.assertTrue(wait_for(lambda: dialog.scanButton.isEnabled()))
+        self.assertEqual(dialog.statusHintLabel.text(), 'The scan did not work: The camera deck does not answer. '
+                                                        'Switch the Crazyflie off and on to restart it.')
+
+
+class OverlapWarningTest(unittest.TestCase):
+    def dialog(self):
+        dialog = ScanButtonTest.dialog(self, scan_seconds=0.02, country='SE',
+                                       access_points=[('Office13', -40, 13, 3, '00:00:00:00:00:01'),
+                                                      ('Lab', -60, 6, 3, '00:00:00:00:00:02')])
+        dialog.show()
+        dialog.set_radio_settings(80, 2)
+        return dialog
+
+    def test_a_network_that_may_disturb_the_radio_has_an_icon_and_a_warning(self):
+        dialog = self.dialog()
+        self.assertTrue(wait_for(lambda: dialog._deck_country == 'SE'))
+        dialog.scanButton.click()
+        self.assertTrue(wait_for(lambda: dialog.scanButton.isEnabled()))
+        buttons = {b.text().split()[0]: b for b in dialog.findChildren(QPushButton) if '(' in b.text()}
+        self.assertFalse(buttons['Office13'].icon().isNull())
+        self.assertTrue(buttons['Lab'].icon().isNull())
+        self.assertIn('Use radio channel', buttons['Office13'].toolTip())
+        buttons['Office13'].click()
+        self.assertIn('may disturb the radio link', dialog.joinChannelHintLabel.text())
+        self.assertIn('Configure 2.x', dialog.joinChannelHintLabel.text())
+
+    def test_a_channel_of_the_own_network_that_may_disturb_the_radio(self):
+        dialog = self.dialog()
+        self.assertTrue(wait_for(lambda: dialog._deck_country == 'SE'))
+        combo = dialog.createChannelCombo
+        combo.setCurrentIndex(combo.findData(13))
+        self.assertFalse(combo.itemIcon(combo.findData(13)).isNull())
+        self.assertTrue(combo.itemIcon(combo.findData(1)).isNull())
+        self.assertIn('Pick Wifi channel 1\u201311 instead', dialog.createChannelHintLabel.text())
+        combo.setCurrentIndex(combo.findData(1))
+        self.assertFalse(dialog.createChannelHintLabel.text())
+
+    def test_over_radio_the_channel_in_use_comes_from_the_address(self):
+        dialog = ScanButtonTest.dialog(self, link='radio://0/65/250K')
+        self.assertEqual((dialog._radio_channel, dialog._radio_speed), (65, 0))
+
+    def test_the_warnings_are_boxes_that_stand_out(self):
+        dialog = self.dialog()
+        self.assertIn('border', dialog.statusChannelLabel.styleSheet())
+
+
 class ManualAddressProblemTest(unittest.TestCase):
     def test_an_address_that_fits_is_fine(self):
         self.assertIsNone(manual_address_problem('192.168.1.50', '255.255.255.0', '192.168.1.1'))
@@ -353,6 +582,64 @@ class ManualAddressProblemTest(unittest.TestCase):
     def test_the_address_of_the_whole_network_is_not_one_to_use(self):
         self.assertIn('whole network', manual_address_problem('192.168.1.0', '255.255.255.0', '192.168.1.1'))
         self.assertIn('whole network', manual_address_problem('192.168.1.255', '255.255.255.0', '192.168.1.1'))
+
+
+class FakeI2CMemory:
+    """The update() of the I2C memory of cflib: a read that starts while another one goes on is dropped"""
+
+    def __init__(self):
+        self.valid = False
+        self.elements = {}
+        self._callback = None
+
+    def update(self, callback):
+        if not self._callback:
+            self._callback = callback
+            self.valid = False
+
+    def finish(self):
+        self.elements = {'radio_channel': 70, 'radio_speed': 2}
+        self.valid = True
+        callback, self._callback = self._callback, None
+        if callback:
+            callback(self)
+
+
+class RadioSettingsTest(unittest.TestCase):
+    """Configure 2.x reads the same memory when the Crazyflie connects, the dialog must not take that read away"""
+
+    def dialog(self, memory):
+        dialog = ScanButtonTest.dialog(self)
+        dialog._helper.cf.mem.get_mems.return_value = [memory]
+        return dialog
+
+    def test_a_hidden_dialog_does_not_read_when_the_crazyflie_connects(self):
+        memory = FakeI2CMemory()
+        dialog = self.dialog(memory)
+        dialog.set_link('usb://0')                      # as on connecting, with the dialog closed
+        configure = []
+        memory.update(configure.append)                 # what Configure 2.x does then
+        memory.finish()
+        self.assertEqual(configure, [memory])
+
+    def test_the_values_configure_read_are_used_when_the_dialog_is_opened(self):
+        memory = FakeI2CMemory()
+        memory.update(lambda _: None)
+        memory.finish()
+        dialog = self.dialog(memory)
+        dialog.show()
+        self.assertTrue(wait_for(lambda: dialog._radio_channel == 70))
+
+    def test_an_open_dialog_waits_for_the_read_of_configure(self):
+        memory = FakeI2CMemory()
+        dialog = self.dialog(memory)
+        dialog.show()
+        dialog.set_link('usb://0')
+        configure = []
+        memory.update(configure.append)
+        memory.finish()
+        self.assertEqual(configure, [memory])
+        self.assertTrue(wait_for(lambda: dialog._radio_channel == 70))
 
 
 class DeckRulesOfTheAddressTest(unittest.TestCase):

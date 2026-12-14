@@ -169,8 +169,142 @@ class AccessPointTest(unittest.TestCase):
         self.assertIn('Disconnect', raised.exception.message)
 
     def test_an_open_network_has_no_password(self):
-        _, _, password, *_ = steps_of(access_point('open-deck', '', 6))[2]
+        password = next(value for _, path, value, *_ in steps_of(access_point('open-deck', '', 6))
+                        if path == 'password')
         self.assertEqual(password, '')
+
+
+class CountryTest(unittest.TestCase):
+    ON_13 = [('Near', -30, 6, 3, '00:00:00:00:00:02'), ('Top', -40, 13, 3, '00:00:00:00:00:03')]
+
+    def test_the_list_follows_the_contract(self):
+        self.assertEqual(len(camera_wifi.COUNTRIES), 42)
+        self.assertEqual(camera_wifi.DEFAULT_COUNTRY, 'WW')
+        self.assertEqual(camera_wifi.country_channels('SE'), list(range(1, 14)))
+        for code in ('US', 'CA', 'TW', 'WW'):
+            self.assertEqual(camera_wifi.country_channels(code), list(range(1, 12)))
+        self.assertEqual(camera_wifi.country_channels('JP'), list(range(1, 15)))
+        # channel 14 is for joining only
+        self.assertEqual(camera_wifi.ap_channels('JP'), list(range(1, 14)))
+
+    def test_a_code_that_is_not_known_is_shown_as_it_is_with_the_channels_of_the_world(self):
+        self.assertEqual(camera_wifi.country_name('XY'), 'XY')
+        self.assertEqual(camera_wifi.country_channels('XY'), list(range(1, 12)))
+
+    def test_the_country_comes_right_after_the_mode(self):
+        for setup in (station('x', 'password1', country='SE'), access_point('x', 'password1', 13, 'SE')):
+            steps = steps_of(setup)
+            self.assertEqual([path for _, path, *_ in steps[:2]], ['mode', 'country'])
+            self.assertEqual(steps[1][2], 'SE')
+            self.assertEqual(steps[1][0], 'wifi')
+
+    def test_a_setup_without_a_country_is_the_world(self):
+        self.assertEqual(steps_of(station('x', 'password1'))[1][2], 'WW')
+
+    def test_the_scan_covers_the_channels_of_the_country_it_is_given(self):
+        wifi, fake = make(access_points=self.ON_13)
+        self.assertEqual([a.ssid for a in wifi.scan()], ['Near'])
+        self.assertEqual([a.ssid for a in wifi.scan('SE')], ['Near', 'Top'])
+        self.assertEqual(fake.contracts.wifi.values['country'], 'SE')
+        self.assertEqual(fake.calls[-2:], [('set', 'country'), ('scan',)])
+
+    def test_a_network_on_a_channel_of_another_country_is_not_found(self):
+        wifi, _ = make(access_points=self.ON_13)
+        with self.assertRaises(CameraDeckError) as raised:
+            wifi.join('Top', PASSWORD)
+        self.assertIn('not found', raised.exception.message)
+        self.assertEqual(wifi.join('Top', PASSWORD, country='SE').state, 'got_ip')
+
+    def test_the_own_network_can_be_on_13_where_the_country_allows_it(self):
+        wifi, _ = make()
+        with self.assertRaises(CameraDeckError):
+            wifi.create('my-deck', 'password1', 13)
+        status = wifi.start(access_point('my-deck', 'password1', 13, 'SE'))
+        self.assertEqual((status.state, status.country), ('got_ip', 'SE'))
+
+    def test_a_country_the_deck_does_not_know_is_said_in_words(self):
+        wifi, _ = make()
+        with self.assertRaises(CameraDeckError) as raised:
+            wifi.join('QuatroGansos', PASSWORD, country='se')
+        self.assertEqual(raised.exception.kind, 'rejected')
+        self.assertIn('country se', raised.exception.message)
+        with self.assertRaises(CameraDeckError) as raised:
+            wifi.scan('XY')
+        self.assertIn('country XY', raised.exception.message)
+
+    def test_the_status_and_the_remembered_network_say_the_country(self):
+        wifi, _ = make()
+        self.assertEqual(wifi.status().country, 'WW')
+        wifi.remember(station('QuatroGansos', PASSWORD, country='SE'))
+        self.assertEqual(wifi.remembered().country, 'SE')
+
+    def test_a_deck_without_the_country_has_none(self):
+        wifi, fake = make()
+        del fake.contracts.wifi.values['country']
+        self.assertEqual(wifi.status().country, '')
+
+    def test_setting_the_country_needs_usb(self):
+        wifi, _ = make(trusted=False)
+        with self.assertRaises(CameraDeckError) as raised:
+            wifi.scan('SE')
+        self.assertEqual(raised.exception.kind, 'usb_required')
+
+
+class ChannelAndClientsTest(unittest.TestCase):
+    def test_a_joined_network_says_its_channel_and_has_no_clients(self):
+        wifi, _ = make()
+        status = wifi.join('QuatroGansos', PASSWORD)
+        self.assertEqual((status.channel, status.clients), (8, None))
+
+    def test_the_own_network_says_its_channel_and_who_joined(self):
+        wifi, fake = make()
+        self.assertEqual((wifi.create('my-deck', 'password1', 11).channel, wifi.status().clients), (11, 0))
+        fake.contracts.wifi.values['ap_clients'] = 2
+        self.assertEqual(wifi.status().clients, 2)
+
+    def test_none_when_on_no_network(self):
+        wifi, _ = make()
+        wifi.join('QuatroGansos', PASSWORD)
+        wifi.leave()
+        self.assertEqual((wifi.status().channel, wifi.status().clients), (None, None))
+
+    def test_a_firmware_without_them(self):
+        wifi, fake = make()
+        wifi.create('my-deck', 'password1', 11)
+        del fake.contracts.wifi.values['channel']
+        del fake.contracts.wifi.values['ap_clients']
+        status = wifi.status()
+        self.assertEqual((status.state, status.channel, status.clients), ('got_ip', None, None))
+
+
+class NoAnswerTest(unittest.TestCase):
+    def test_a_deck_that_does_not_answer_is_said_in_words(self):
+        from cflib.crazyflie.apiservice import CrazyflieApiserviceError, FirmwareErrno
+        contracts = MagicMock()
+        contracts.wifi.set.side_effect = CrazyflieApiserviceError(FirmwareErrno.ETIMEDOUT, False)
+        with self.assertRaises(CameraDeckError) as raised:
+            CameraWifi(MagicMock(), contracts).scan('SE')
+        self.assertEqual(raised.exception.kind, 'no_answer')
+        self.assertIn('Switch the Crazyflie off and on', raised.exception.message)
+
+    def test_also_when_it_is_why_the_contract_was_not_found(self):
+        from cflib.crazyflie.apiservice import ContractNotFoundError, CrazyflieApiserviceError, FirmwareErrno
+        endpoint = MagicMock(path='deck:bcCam')
+        error = ContractNotFoundError('bitcraze.wifi@0.1',
+                                      [(endpoint, CrazyflieApiserviceError(FirmwareErrno.ETIMEDOUT, False))])
+        fake = MagicMock()
+        fake.state.side_effect = error
+        with self.assertRaises(CameraDeckError) as raised:
+            CameraWifi(fake, None).status()
+        self.assertEqual(raised.exception.kind, 'no_answer')
+
+    def test_a_contract_that_is_not_there_is_still_no_deck(self):
+        from cflib.crazyflie.apiservice import ContractNotFoundError
+        fake = MagicMock()
+        fake.state.side_effect = ContractNotFoundError('bitcraze.wifi@0.1')
+        with self.assertRaises(CameraDeckError) as raised:
+            CameraWifi(fake, None).status()
+        self.assertEqual(raised.exception.kind, 'unavailable')
 
 
 class OverRadioTest(unittest.TestCase):
@@ -205,7 +339,7 @@ class RememberTest(unittest.TestCase):
         wifi, _ = make()
         self.assertIsNone(wifi.remembered())
         wifi.remember(access_point('my-deck', 'password1', 11))
-        self.assertEqual(tuple(wifi.remembered()), ('my-deck', True))
+        self.assertEqual(tuple(wifi.remembered()), ('my-deck', True, 'WW'))
         wifi.forget()
         self.assertIsNone(wifi.remembered())
 

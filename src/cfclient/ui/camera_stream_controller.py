@@ -129,6 +129,11 @@ class CameraStreamController(QObject):
         self._recorder = None
         self._emit('recordingFinished', result)
 
+    def stats(self):
+        """What the stream has received so far, a StreamStats, None when there is no stream"""
+        stream = self._stream
+        return stream.stats() if stream is not None else None
+
     def latest_frame(self):
         """The newest frame, a QImage, None if there is none"""
         with self._lock:

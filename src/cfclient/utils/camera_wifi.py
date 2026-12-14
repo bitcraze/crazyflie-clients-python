@@ -48,12 +48,14 @@ import ipaddress
 import logging
 from collections import namedtuple
 
-from cfclient.utils.camera_deck import (ENDPOINT_PATH, WIFI_SCRIPT, CameraDeckError, _translate)
+from cfclient.utils.camera_deck import (ENDPOINT_PATH, NO_ANSWER_MESSAGE, WIFI_SCRIPT, CameraDeckError, _translate,
+                                        no_answer)
 
 __author__ = 'Bitcraze AB'
 __all__ = ['CameraWifi', 'AccessPoint', 'WifiStatus', 'NetworkSetup', 'StaticAddress', 'Remembered', 'security_name',
            'WIFI_API_AVAILABLE', 'JOIN_TIMEOUT', 'SCAN_TIMEOUT', 'AP_ADDRESS', 'AP_PREFIX_LENGTH', 'station',
-           'access_point', 'steps_of']
+           'access_point', 'steps_of', 'COUNTRIES', 'DEFAULT_COUNTRY', 'country_name', 'country_channels',
+           'ap_channels']
 
 logger = logging.getLogger(__name__)
 
@@ -97,34 +99,110 @@ NO_ADDRESS_MESSAGE = ('The camera deck joined the network but did not get an add
                       'a DHCP server?')
 NO_NETWORK_MESSAGE = 'The camera deck did not start its network in time.'
 SCAN_WHILE_AP_MESSAGE = 'The camera deck cannot scan while it runs its own network. Disconnect it first.'
+COUNTRY_REJECTED_MESSAGE = 'The camera deck does not know the country %s.'
+
+# The countries the deck takes for the country setting of bitcraze.wifi 0.1, with the Wifi channels it may use there,
+# from the contract in the firmware docs (docs/functional-areas/apiservice-contracts/wifi.md). The country decides the
+# channels the deck scans, joins a network on and makes its own network on. WW, the default, is the channels allowed
+# everywhere, and leaves out 12 and 13 in most countries. A later version may add codes: one that is not here is shown
+# as it is.
+DEFAULT_COUNTRY = 'WW'
+_EU_CHANNELS = tuple(range(1, 14))
+_US_CHANNELS = tuple(range(1, 12))
+COUNTRIES = {
+    'AT': ('Austria', _EU_CHANNELS),
+    'AU': ('Australia', _EU_CHANNELS),
+    'BE': ('Belgium', _EU_CHANNELS),
+    'BG': ('Bulgaria', _EU_CHANNELS),
+    'BR': ('Brazil', _EU_CHANNELS),
+    'CA': ('Canada', _US_CHANNELS),
+    'CH': ('Switzerland', _EU_CHANNELS),
+    'CN': ('China', _EU_CHANNELS),
+    'CY': ('Cyprus', _EU_CHANNELS),
+    'CZ': ('Czechia', _EU_CHANNELS),
+    'DE': ('Germany', _EU_CHANNELS),
+    'DK': ('Denmark', _EU_CHANNELS),
+    'EE': ('Estonia', _EU_CHANNELS),
+    'ES': ('Spain', _EU_CHANNELS),
+    'EU': ('European Union', _EU_CHANNELS),
+    'FI': ('Finland', _EU_CHANNELS),
+    'FR': ('France', _EU_CHANNELS),
+    'GB': ('United Kingdom', _EU_CHANNELS),
+    'GR': ('Greece', _EU_CHANNELS),
+    'HR': ('Croatia', _EU_CHANNELS),
+    'HU': ('Hungary', _EU_CHANNELS),
+    'IE': ('Ireland', _EU_CHANNELS),
+    'IN': ('India', _EU_CHANNELS),
+    'IT': ('Italy', _EU_CHANNELS),
+    'JP': ('Japan', tuple(range(1, 15))),
+    'KR': ('South Korea', _EU_CHANNELS),
+    'LT': ('Lithuania', _EU_CHANNELS),
+    'LU': ('Luxembourg', _EU_CHANNELS),
+    'LV': ('Latvia', _EU_CHANNELS),
+    'MT': ('Malta', _EU_CHANNELS),
+    'NL': ('Netherlands', _EU_CHANNELS),
+    'NZ': ('New Zealand', _EU_CHANNELS),
+    'PL': ('Poland', _EU_CHANNELS),
+    'PT': ('Portugal', _EU_CHANNELS),
+    'RO': ('Romania', _EU_CHANNELS),
+    'SE': ('Sweden', _EU_CHANNELS),
+    'SI': ('Slovenia', _EU_CHANNELS),
+    'SK': ('Slovakia', _EU_CHANNELS),
+    'TH': ('Thailand', _EU_CHANNELS),
+    'TW': ('Taiwan', _US_CHANNELS),
+    'US': ('United States', _US_CHANNELS),
+    # The doc calls it World
+    'WW': ('World-wide', _US_CHANNELS),
+}
+# The deck's own network stays within these, also where a station may use more (channel 14 in JP)
+AP_CHANNEL_MAX = 13
 
 # state is 'disconnected', 'connecting', 'connected' (joined or the access point runs, no address yet), 'got_ip' or
 # 'failed' (the deck keeps trying to join). ssid is the name of the network the deck was told to join or to make, or ''
 # for none, and ip, netmask, gateway and dns are text. mode is 'station' or 'access_point', reason says why it
-# failed.
-WifiStatus = namedtuple('WifiStatus', 'state ssid ip netmask gateway dns mode reason', defaults=('station', ''))
+# failed, and country is the code of the country the deck is set to, '' when it is not known. channel is the Wifi
+# channel the deck is on, and clients the number of devices that have joined its own network, both None when not known
+# (or not on a network, or not running its own).
+WifiStatus = namedtuple('WifiStatus', 'state ssid ip netmask gateway dns mode reason country channel clients',
+                        defaults=('station', '', '', None, None))
 AccessPoint = namedtuple('AccessPoint', 'ssid rssi channel security bssid')
 # The address the deck is told to have in a network it joins: all text, the netmask like 255.255.255.0, and the gateway
 # and the DNS server '' for none
 StaticAddress = namedtuple('StaticAddress', 'address netmask gateway dns')
 # What the deck is set up with. access_point makes its own network on channel, and is the DHCP server of it, else the
-# deck joins ssid, with the address of static or from DHCP when that is None.
-NetworkSetup = namedtuple('NetworkSetup', 'ssid password access_point channel static',
-                          defaults=(False, None, None))
-# The network that is remembered in the Crazyflie
-Remembered = namedtuple('Remembered', 'ssid access_point')
+# deck joins ssid, with the address of static or from DHCP when that is None. country is the code of the country the
+# deck is used in, which decides the channels it may use.
+NetworkSetup = namedtuple('NetworkSetup', 'ssid password access_point channel static country',
+                          defaults=(False, None, None, DEFAULT_COUNTRY))
+# The network that is remembered in the Crazyflie, country is '' when the script does not set it
+Remembered = namedtuple('Remembered', 'ssid access_point country', defaults=('',))
 
 NO_ADDRESS = '0.0.0.0'
 
 
-def station(ssid, password, static=None):
+def station(ssid, password, static=None, country=DEFAULT_COUNTRY):
     """The setup to join a network"""
-    return NetworkSetup(ssid, password, False, None, static)
+    return NetworkSetup(ssid, password, False, None, static, country)
 
 
-def access_point(ssid, password, channel):
+def access_point(ssid, password, channel, country=DEFAULT_COUNTRY):
     """The setup to make a network, open when the password is empty"""
-    return NetworkSetup(ssid, password, True, channel, None)
+    return NetworkSetup(ssid, password, True, channel, None, country)
+
+
+def country_name(code):
+    """The name of a country code, the code itself for one that is not known"""
+    return COUNTRIES[code][0] if code in COUNTRIES else code
+
+
+def country_channels(code):
+    """The Wifi channels the deck may use in a country, the ones of the world for one that is not known"""
+    return list(COUNTRIES.get(code, COUNTRIES[DEFAULT_COUNTRY])[1])
+
+
+def ap_channels(code):
+    """The Wifi channels the deck's own network can be on in a country"""
+    return [channel for channel in country_channels(code) if channel <= AP_CHANNEL_MAX]
 
 
 def security_name(code):
@@ -157,6 +235,7 @@ def steps_of(setup):
         steps = [('wifi', 'mode', MODE_ACCESS_POINT, ValueType.U8, False)]
     else:
         steps = [('wifi', 'mode', MODE_STATION, ValueType.U8, False)]
+    steps.append(('wifi', 'country', setup.country or DEFAULT_COUNTRY, ValueType.STRING, False))
     ssid = setup.ssid.encode('utf-8') if isinstance(setup.ssid, str) else bytes(setup.ssid)
     steps.append(('wifi', 'ssid', ssid, ValueType.BYTES, False))
     steps.append(('wifi', 'password', setup.password or '', ValueType.STRING, True))
@@ -219,9 +298,12 @@ class CameraWifi:
             return None
         return cls(wifi, Contracts(cf))
 
-    def scan(self, timeout=SCAN_TIMEOUT):
-        """The networks the deck finds, as AccessPoint, the strongest first. Blocks for the seconds of the scan.
-        Raises CameraDeckError."""
+    def scan(self, country=None, timeout=SCAN_TIMEOUT):
+        """The networks the deck finds, as AccessPoint, the strongest first. Blocks for the seconds of the scan. The
+        deck scans the channels of its country: country, when given, is set first, which the deck takes for the scan
+        while it is not on a network. Raises CameraDeckError."""
+        if country:
+            self.set_country(country)
         try:
             found = self._wifi.scan(timeout=timeout)
         except EndpointError as e:
@@ -233,16 +315,28 @@ class CameraWifi:
         return [AccessPoint(ap.ssid.decode('utf-8', errors='replace'), ap.rssi, ap.channel, int(ap.auth), ap.bssid)
                 for ap in found]
 
-    def join(self, ssid, password, static=None, timeout=JOIN_TIMEOUT):
+    def join(self, ssid, password, static=None, timeout=JOIN_TIMEOUT, country=DEFAULT_COUNTRY):
         """Tell the deck the network and join it, with the address of static (a StaticAddress) or from DHCP. Returns
         the WifiStatus when it has an address. Blocks, for up to the timeout. Raises CameraDeckError with a message
         that does not contain the password."""
-        return self.start(station(ssid, password, static), timeout)
+        return self.start(station(ssid, password, static, country), timeout)
 
-    def create(self, ssid, password, channel, timeout=JOIN_TIMEOUT):
+    def create(self, ssid, password, channel, timeout=JOIN_TIMEOUT, country=DEFAULT_COUNTRY):
         """Make the network of the deck, open with an empty password, and give out the addresses of it. Returns the
         WifiStatus when it runs. Raises CameraDeckError."""
-        return self.start(access_point(ssid, password, channel), timeout)
+        return self.start(access_point(ssid, password, channel, country), timeout)
+
+    def set_country(self, country):
+        """Stage the country on the deck: a scan takes it while the deck is not on a network, a connect applies it.
+        Over USB only. Raises CameraDeckError."""
+        try:
+            self._contracts.wifi.set('country', country, ValueType.STRING)
+        except EndpointError as e:
+            if getattr(e, 'code', None) == ApiserviceErrorCode.INVALID_VALUE:
+                raise CameraDeckError('rejected', COUNTRY_REJECTED_MESSAGE % country)
+            raise self._error(e, 'The country could not be set')
+        except Exception as e:
+            raise self._error(e, 'The country could not be set')
 
     def start(self, setup, timeout=JOIN_TIMEOUT):
         """Set the deck up with a NetworkSetup and bring the network up"""
@@ -269,6 +363,10 @@ class CameraWifi:
                 bindings[contract].set(path, value, value_type)
         except (ValueError, TypeError) as e:
             raise CameraDeckError('rejected', 'The network settings are not valid: %s' % e)
+        except EndpointError as e:
+            if getattr(e, 'code', None) == ApiserviceErrorCode.INVALID_VALUE and setup.country not in COUNTRIES:
+                raise CameraDeckError('rejected', COUNTRY_REJECTED_MESSAGE % setup.country)
+            raise
 
     def leave(self):
         """Make the deck leave the network, it does not rejoin it. Raises CameraDeckError."""
@@ -290,19 +388,46 @@ class CameraWifi:
             state = self._wifi.state()
             wifi = self._contracts.wifi if self._contracts is not None else None
             ssid = self._ssid(wifi)
+            country = self._country(wifi)
             mode = 'access_point' if wifi is not None and wifi.get('mode') == MODE_ACCESS_POINT else 'station'
             reason = ''
             if state == getattr(WifiState, 'FAILED', None) and wifi is not None:
                 reason = _fail_message(_fail_reason(wifi.get('fail_reason')))
             if state != getattr(WifiState, 'CONNECTED', None):
                 return WifiStatus(_state_name(state), ssid, NO_ADDRESS, NO_ADDRESS, NO_ADDRESS, NO_ADDRESS, mode,
-                                  reason)
+                                  reason, country)
             info = self._wifi.ip_info()
+            channel = self._count(wifi, 'channel') or None      # 0 when idle
+            clients = self._count(wifi, 'ap_clients') if mode == 'access_point' else None
         except Exception as e:
             raise self._error(e, 'Could not read the Wifi of the camera deck')
         address = [str(part) for part in info]
         # The link is up first, and the deck has an address a moment after
-        return WifiStatus('connected' if address[0] == NO_ADDRESS else 'got_ip', ssid, *address, mode, reason)
+        return WifiStatus('connected' if address[0] == NO_ADDRESS else 'got_ip', ssid, *address, mode, reason,
+                          country, channel, clients)
+
+    @staticmethod
+    def _count(wifi, path):
+        """A number of the status of the Wifi contract, None when it cannot be read, as for an older firmware"""
+        if wifi is None:
+            return None
+        try:
+            value = wifi.get(path)
+        except Exception:
+            logger.debug('Could not read %s of the camera deck', path, exc_info=True)
+            return None
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    def rssi(self):
+        """The signal of the network the deck has joined, in dBm, None when it has joined none (as for its own
+        network) or it cannot be read. Works over any link."""
+        try:
+            dbm = self._contracts.wifi.get('rssi')
+        except Exception:
+            logger.debug('Could not read the signal of the camera deck', exc_info=True)
+            return None
+        # 0 when the deck is not on a network
+        return dbm if isinstance(dbm, int) and dbm < 0 else None
 
     def _ssid(self, wifi):
         if wifi is None:
@@ -311,6 +436,16 @@ class CameraWifi:
             return bytes(wifi.get('ssid')).decode('utf-8', errors='replace')
         except Exception:
             logger.debug('Could not read the name of the network', exc_info=True)
+            return ''
+
+    def _country(self, wifi):
+        """The country the deck is set to, '' when it is not known, as for a firmware without it"""
+        if wifi is None:
+            return ''
+        try:
+            return str(wifi.get('country')).strip()
+        except Exception:
+            logger.debug('Could not read the country of the camera deck', exc_info=True)
             return ''
 
     # ---- remembering the network in the Crazyflie
@@ -353,7 +488,8 @@ class CameraWifi:
             if ssid is None:
                 return None
             return Remembered(bytes(ssid).decode('utf-8', errors='replace'),
-                              by_path.get(wifi.path('mode')) == MODE_ACCESS_POINT)
+                              by_path.get(wifi.path('mode')) == MODE_ACCESS_POINT,
+                              str(by_path.get(wifi.path('country')) or ''))
         except Exception as e:
             raise self._error(e, 'Could not look for a remembered network')
 
@@ -362,6 +498,8 @@ class CameraWifi:
         """What went wrong, as a CameraDeckError for the user"""
         if isinstance(error, CameraDeckError):
             return error
+        if no_answer(error):
+            return CameraDeckError('no_answer', NO_ANSWER_MESSAGE)
         if isinstance(error, WifiConnectError) and WifiConnectError is not Exception:
             return CameraDeckError('rejected', _fail_message(getattr(error, 'reason', None)))
         if isinstance(error, (WifiNotAvailableError, ContractNotFoundError, AmbiguousContractError)) \

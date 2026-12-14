@@ -73,6 +73,8 @@ STORE_TASKS = ('export', 'import', 'save', 'reset', 'store_status')
 # The Wifi of the deck is read now and then too, as it changes by itself: the network can be lost and rejoined, and the
 # dialog can make the deck join or leave one
 WIFI_INTERVAL = 2.0
+# The signal of the network the deck has joined, and the stream counters of the deck while the video streams, are read
+# with the rest. The firmware docs suggest reading the signal about once a second.
 
 
 class CameraDeckController(QObject):
@@ -91,6 +93,9 @@ class CameraDeckController(QObject):
     # A saved-settings action is done: which one ('export', 'import', 'save' or 'reset'), whether it worked, and what
     # to tell the user
     storeActionFinished = pyqtSignal(str, bool, str)
+    # How the link to the deck is: the stream counters of the deck (DeckCounters, None when not streaming or the
+    # firmware has none) and the signal of the network it has joined in dBm (None when not known)
+    linkRead = pyqtSignal(object, object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -103,6 +108,9 @@ class CameraDeckController(QObject):
         self._thread = None
         self._stopped = False
         self._next_poll = 0.0
+        self._streaming = False
+        # False once the deck has said that its firmware does not count the frames of the stream
+        self._counters_available = True
 
     # ---- called from the UI thread
 
@@ -148,6 +156,10 @@ class CameraDeckController(QObject):
             self._pending[name] = value
             self._lock.notify()
         self._ensure_thread()
+
+    def set_streaming(self, streaming):
+        """Tell if the video streams, the counters of the deck are only read then"""
+        self._streaming = streaming
 
     def stop(self):
         with self._lock:
@@ -202,6 +214,7 @@ class CameraDeckController(QObject):
             self._deck = None
             self._wifi = None
             self.availabilityChanged.emit(False)
+            self.linkRead.emit(None, None)
         elif kind == 'set' and self._deck is not None:
             self._set(*argument)
         elif kind in STORE_TASKS and self._deck is not None:
@@ -214,6 +227,28 @@ class CameraDeckController(QObject):
                     if current is not None:
                         self.settingApplied.emit(name, current)
             self._read_wifi()
+            self._read_link()
+
+    def _read_link(self):
+        """Tell the UI the stream counters of the deck and the signal"""
+        if self._deck is None and self._wifi is None:
+            return
+        counters = None
+        if self._streaming and self._counters_available and self._deck is not None:
+            try:
+                counters = self._deck.stream_counters()
+            except CameraDeckError as e:
+                if e.kind == 'unavailable':
+                    logger.info('No stream counters: %s', e.message)
+                    self._counters_available = False
+                else:
+                    logger.debug('Could not read the stream counters: %s', e.message)
+        rssi = None
+        status = self._wifi_status
+        # Only a deck that has joined a network hears one, its own network has no signal to read
+        if self._wifi is not None and status and status.state == 'got_ip' and status.mode == 'station':
+            rssi = self._wifi.rssi()
+        self.linkRead.emit(counters, rssi)
 
     def _read_wifi(self):
         """Tell the UI what the Wifi of the deck is doing, when that is not what it was told last"""
@@ -243,6 +278,7 @@ class CameraDeckController(QObject):
     def _start(self, deck, wifi=None):
         self._wifi = wifi
         self._wifi_status = False
+        self._counters_available = True
         if deck is None:
             self._deck = None
             self.availabilityChanged.emit(False)

@@ -194,7 +194,7 @@ class NotConnectedTest(unittest.TestCase):
         t = self.tab
         self.assertEqual(t.videoPlaceholderTitleLabel.text(), tab_module.NOT_CONNECTED_TITLE)
         self.assertEqual(t.videoPlaceholderHintLabel.text(), tab_module.NOT_CONNECTED_HINT)
-        self.assertTrue(t.wifiSettingsButton.isHidden())             # nothing to open without a Crazyflie
+        self.assertTrue(t.wifiSettingsButton.isHidden())             # the Wifi is set up over the Crazyflie
         self.assertTrue(t.wifiDeckLabel.isHidden() and t.wifiPcLabel.isHidden())
 
     def test_the_video_is_replaced_by_the_placeholder_when_the_crazyflie_is_lost(self):
@@ -330,22 +330,39 @@ class NotConnectedTest(unittest.TestCase):
         self.assertEqual(style, tab_module.STYLE_DARK_BUTTON)
         self.assertIn('#d0d0d0', style)
 
-    def test_the_message_that_the_deck_does_not_answer_has_the_button_too(self):
-        from cfclient.ui.camera_stream_controller import NO_ANSWER_MESSAGE
+    def test_the_button_is_there_whatever_the_message(self):
         t = self.tab
         t._isConnected = True
-        t._stream_state_changed('error', NO_ANSWER_MESSAGE)
-        self.assertFalse(t.wifiSettingsButton.isHidden())
         t._stream_state_changed('error', 'Could not reach the camera deck: Network is unreachable')
-        self.assertTrue(t.wifiSettingsButton.isHidden())
-
-    def test_the_button_goes_when_the_message_does(self):
-        t = self.tab
-        t._isConnected = True
-        t._update_camera_status()
+        self.assertFalse(t.wifiSettingsButton.isHidden())
         t._deck_connected = t._pc_connected = True
         t._update_camera_status()
+        self.assertFalse(t.wifiSettingsButton.isHidden())
+
+    def test_the_button_goes_when_the_crazyflie_does(self):
+        t = self.tab
+        t._isConnected = True
+        t._update_camera_status()
+        self.assertFalse(t.wifiSettingsButton.isHidden())
+        t._isConnected = False
+        t._update_camera_status()
         self.assertTrue(t.wifiSettingsButton.isHidden())
+
+    def test_the_button_goes_with_the_placeholder_while_streaming(self):
+        t = self.tab
+        t._isConnected = True
+        t._update_camera_status()
+        t.resize(1200, 900)
+        t.show()
+        QApplication.processEvents()
+        self.assertTrue(t.wifiSettingsButton.isVisible())
+        t.set_streaming(True)
+        QApplication.processEvents()
+        self.assertFalse(t.wifiSettingsButton.isVisible())
+        t.set_streaming(False)
+        QApplication.processEvents()
+        self.assertTrue(t.wifiSettingsButton.isVisible())
+        t.hide()
 
     def test_a_video_that_runs_can_be_stopped_without_a_crazyflie(self):
         t = self.tab

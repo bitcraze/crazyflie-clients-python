@@ -12,7 +12,7 @@
 import os
 import time
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
                              QSlider, QSpinBox, QVBoxLayout, QWidget)
 
@@ -50,6 +50,17 @@ class WifiCameraDevPanel(QWidget):
         self._signal_label = QLabel()
 
         self._streaming = QCheckBox('Streaming (enables Record button)')
+        # Fakes the readings of the link indicator while "Streaming" is on: per 2 s, 60 frames made, and where they go
+        self._health = QComboBox()
+        for name, case in (('Off', None), ('All frames through', {}), ('Wifi stalls', {'link_stalled': 12}),
+                           ('Lost on the way', {'lost': 20}), ('Deck cannot keep up', {'skipped': 15}),
+                           ('Frames too large', {'invalid': 6}), ('Out of memory', {'no_memory': 4}),
+                           ('Old firmware (no counters)', {'old': 8})):
+            self._health.addItem(name, case)
+        self._health_timer = QTimer(self)
+        self._health_timer.setInterval(2000)
+        self._health_timer.timeout.connect(self._fake_health_reading)
+        self._health_counts = None
         self._recording = QCheckBox('Recording (only while streaming)')
         self._recording.setEnabled(False)
         self._flight = QCheckBox('Flight controls enabled')
@@ -66,6 +77,7 @@ class WifiCameraDevPanel(QWidget):
         form.addRow(self._signal_valid)
         form.addRow(self._signal_label, self._signal)
         form.addRow(self._streaming)
+        form.addRow('Fake stream health', self._health)
         form.addRow(self._recording)
         form.addRow(self._flight)
         form.addRow('Stream size', self._size)
@@ -132,6 +144,7 @@ class WifiCameraDevPanel(QWidget):
         self._size.currentIndexChanged.connect(lambda _: self._tab.set_stream_size(*self._size.currentData()))
         self._signal.valueChanged.connect(self._apply)
         self._streaming.toggled.connect(self._apply_streaming)
+        self._health.currentIndexChanged.connect(self._apply_health)
         self._recording.toggled.connect(self._apply_recording)
 
         self._apply()
@@ -183,6 +196,44 @@ class WifiCameraDevPanel(QWidget):
         self._recording.setEnabled(streaming)
         if not streaming:
             self._recording.setChecked(False)
+
+    def _apply_health(self, *_):
+        case = self._health.currentData()
+        self._health_counts = None
+        self._tab._health.reset()
+        if case is None:
+            self._health_timer.stop()
+        else:
+            self._fake_health_reading()
+            self._health_timer.start()
+
+    def _fake_health_reading(self):
+        from cfclient.utils.camera_stream import StreamStats
+        from cfclient.utils.stream_health import DeckCounters
+        case = self._health.currentData()
+        if case is None or not self._streaming.isChecked():
+            return
+        if self._health_counts is None:
+            # deck counters, then shown, broken, packets and packets missing
+            self._health_counts = [5000, 5000, 0, 0, 0, 0, 0, 0, 0, 0]
+        c = self._health_counts
+        made = 60
+        dropped = {key: case.get(key, 0) for key in ('link_stalled', 'no_memory', 'send_error', 'invalid')}
+        sent = made - case.get('skipped', 0) - sum(dropped.values())
+        lost = case.get('lost', 0) + case.get('old', 0)
+        c[0] += made
+        c[1] += sent
+        for index, key in enumerate(('link_stalled', 'no_memory', 'send_error', 'invalid')):
+            c[2 + index] += dropped[key]
+        c[6] += sent - lost
+        c[7] += lost
+        c[8] += (sent - lost) * 46 + lost * 44
+        c[9] += lost * 2
+        stats = StreamStats(c[6], c[7], 0.0, 0, c[8], c[9])
+        self._tab._stream_controller.stats = lambda: stats
+        counters = None if 'old' in case else DeckCounters(*c[:6])
+        dbm = self._signal.value() if self._deck.isChecked() and self._signal_valid.isChecked() else None
+        self._tab._link_read(counters, dbm)
 
     def _apply_recording(self, recording):
         self._tab.set_recording(recording)

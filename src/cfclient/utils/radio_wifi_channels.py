@@ -36,7 +36,8 @@ NOTE: not tested on real hardware yet. The widths and the margin are estimates, 
 __author__ = 'Bitcraze AB'
 __all__ = ['RADIO_CHANNEL_MAX', 'DEFAULT_RADIO_CHANNEL', 'DEFAULT_RADIO_SPEED', 'WIFI_CHANNELS',
            'WIFI_CHANNELS_ALLOWED', 'radio_frequency', 'wifi_frequency', 'conflicts',
-           'compatible_radio_channels', 'compatible_wifi_channels', 'radio_ranges', 'format_ranges']
+           'compatible_radio_channels', 'compatible_wifi_channels', 'radio_ranges', 'format_ranges',
+           'radio_of_uri', 'overlap_text']
 
 # The radio channel is at 2400 MHz + the channel number. The client's user guide says channels 0 to 80
 # are OK to use in most countries, higher ones may not be allowed, so never suggest those.
@@ -45,11 +46,12 @@ DEFAULT_RADIO_CHANNEL = 80
 # Same numbering as the radio speed in Configure 2.x: 0 = 250 Kbit/s, 1 = 1 Mbit/s, 2 = 2 Mbit/s
 DEFAULT_RADIO_SPEED = 2
 
-# Wifi channel 1 to 13 are at 2412 to 2472 MHz, 5 MHz apart. The deck's region decides which are allowed:
-# 12 and 13 only in some regions (deck settings reference S89), and the board file sets "US" for now.
-# TODO: use the region of the deck when it can be read or set, and then allow 12 and 13 where they are.
-WIFI_CHANNELS = list(range(1, 14))
+# Wifi channel 1 to 13 are at 2412 to 2472 MHz, 5 MHz apart, and channel 14 (Japan only) at 2484 MHz. The country of
+# the deck decides which it may use, see COUNTRIES in camera_wifi.py. The allowed ones here are the ones of every
+# country, for when the country is not known.
+WIFI_CHANNELS = list(range(1, 15))
 WIFI_CHANNELS_ALLOWED = list(range(1, 12))
+WIFI_CHANNEL_14_MHZ = 2484
 
 # TODO(hardware test): all the numbers below are estimates and have to be tested with a real camera deck
 # and Crazyradio, then changed. The deck's Wifi antenna sits right next to the Crazyflie's radio, so a
@@ -71,6 +73,8 @@ def radio_frequency(channel):
 
 def wifi_frequency(channel):
     """The center frequency of a Wifi channel, in MHz"""
+    if channel == 14:
+        return WIFI_CHANNEL_14_MHZ
     return 2407 + 5 * channel
 
 
@@ -108,3 +112,36 @@ def format_ranges(channels):
     if len(parts) <= 1:
         return ''.join(parts)
     return ', '.join(parts[:-1]) + ' and ' + parts[-1]
+
+
+# The speed in a radio address, as in radio://0/80/2M, in the numbering of Configure 2.x
+_URI_SPEEDS = {'250K': 0, '1M': 1, '2M': 2}
+
+
+def radio_of_uri(uri):
+    """The radio channel and speed of a radio address like radio://0/80/2M/E7E7E7E7E7, None when it is not one or
+    does not say. A Crazyradio has to be on the channel of the Crazyflie, so it is the channel in use."""
+    if not isinstance(uri, str) or not uri.startswith('radio://'):
+        return None
+    parts = uri[len('radio://'):].split('/')
+    if len(parts) < 3:
+        return None
+    try:
+        channel = int(parts[1])
+    except ValueError:
+        return None
+    speed = _URI_SPEEDS.get(parts[2].upper())
+    return (channel, speed) if speed is not None else None
+
+
+def overlap_text(wifi_channel, radio_channel, radio_speed):
+    """What to do about a Wifi channel that may disturb the radio link, as (headline, advice), None when it does not.
+    The advice is for the radio, as the Wifi channel is the one of the network."""
+    if not conflicts(radio_channel, radio_speed, wifi_channel):
+        return None
+    working = format_ranges(compatible_radio_channels(wifi_channel, radio_speed)) or 'none'
+    headline = 'Wifi channel %d may disturb the radio link on radio channel %d.' % (wifi_channel, radio_channel)
+    advice = 'Use radio channel %s instead (change it in Configure 2.x).' % working
+    if radio_speed == 0:
+        advice += ' A faster radio speed (1 or 2 Mbit/s) also lowers the risk.'
+    return headline, advice

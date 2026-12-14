@@ -55,6 +55,16 @@ class FrameAssemblerTest(unittest.TestCase):
         self.assertEqual(results[-1], (2, newer))
         self.assertEqual(assembler.lost, 1)
 
+    def test_the_packets_that_came_and_the_ones_missing_of_a_lost_frame_are_counted(self):
+        assembler = FrameAssembler()
+        broken = packets(1, jpeg(5000))          # 4 packets
+        for packet in broken[:3]:
+            assembler.add(packet)
+        assembler.add(broken[0])                 # one that comes twice counts once
+        for packet in packets(2, jpeg(100)):
+            assembler.add(packet)
+        self.assertEqual((assembler.packets, assembler.packets_missing, assembler.lost), (4, 1, 1))
+
     def test_old_unfinished_frames_are_given_up(self):
         assembler = FrameAssembler()
         assembler.add(packets(1, jpeg(4000))[0])

@@ -45,13 +45,16 @@ import logging
 from collections import namedtuple
 
 from cflib.crazyflie.apiservice import (ApiserviceBusyError, ApiserviceDisconnectedError, ApiserviceError,
-                                        ApiserviceErrorCode, ApiserviceTimeoutError, EndpointError,
+                                        ApiserviceErrorCode, ApiserviceTimeoutError, CrazyflieApiserviceError,
+                                        EndpointError, FirmwareErrno,
                                         EndpointNotReadyError, TrustedLinkRequiredError, UnexpectedResponseError,
                                         UnknownEndpointError)
-from cflib.crazyflie.apiservice import ValueType
+from cflib.crazyflie.apiservice import ContractNotFoundError, ValueType
 from cflib.crazyflie.apiservice_codec import MalformedValueError
 from cflib.crazyflie.camera import (ENDPOINT_PATH, GAMMA_INPUTS, CameraFraming, Factor, LensShadingGains, Rect,
                                     Rgb)
+
+from cfclient.utils.stream_health import COUNTER_PATHS, DeckCounters
 
 __author__ = 'Bitcraze AB'
 __all__ = ['ENDPOINT_PATH', 'CameraDeck', 'CameraDeckError', 'CameraFraming', 'DEFAULT_FRAMING', 'check_framing',
@@ -63,6 +66,13 @@ logger = logging.getLogger(__name__)
 # The script that remembers a Wifi network in the Crazyflie, see camera_wifi.py. It is not one of the camera settings,
 # and sorts before them, so that the deck is on the network when they are set.
 WIFI_SCRIPT = 'cfc.0_wifi'
+# The Crazyflie passed the request on and the deck did not answer, or could not be reached: it has stopped, and only
+# restarting it helps
+NO_ANSWER_ERRNOS = frozenset((FirmwareErrno.ETIMEDOUT, FirmwareErrno.EIO, FirmwareErrno.ECONNRESET,
+                              FirmwareErrno.ENOTCONN))
+NO_ANSWER_MESSAGE = 'The camera deck does not answer. Switch the Crazyflie off and on to restart it.'
+# The contract of the camera paths of the deck. TODO: the stream counters are read here until cflib has them.
+CAMERA_CONTRACT = 'bcCam.camera@0.1'
 
 # The view of the sensor that the picture is cut from, (0, 0) is the top left corner
 VIEW_WIDTH = 1280
@@ -340,10 +350,20 @@ SETTINGS = {s.name: s for s in (
 LIB_ERRORS = (ApiserviceError, MalformedValueError, ValueError, TypeError)
 
 
+def no_answer(error):
+    """If an error of cflib says that the deck does not answer. Looking for a contract skips an endpoint that does not
+    answer, and then says that no endpoint has the contract, with why in skipped."""
+    if isinstance(error, CrazyflieApiserviceError):
+        return getattr(error, 'errno', None) in NO_ANSWER_ERRNOS
+    return any(no_answer(skipped) for _, skipped in getattr(error, 'skipped', ()) or ())
+
+
 def _translate(error):
     """Turn what cflib raises into a CameraDeckError with a message for the user"""
     if isinstance(error, CameraDeckError):
         return error
+    if no_answer(error):
+        return CameraDeckError('no_answer', NO_ANSWER_MESSAGE)
     if isinstance(error, TrustedLinkRequiredError):
         return CameraDeckError('usb_required', 'Connect to the Crazyflie over USB to change the Wifi of the camera '
                                                'deck')
@@ -384,6 +404,7 @@ class CameraDeck:
     def __init__(self, camera, storage=None):
         self._camera = camera
         self._storage = storage
+        self._camera_contract = None
 
     @classmethod
     def from_crazyflie(cls, cf):
@@ -413,6 +434,20 @@ class CameraDeck:
         is committed. Raises CameraDeckError."""
         try:
             return self.storage.stored(self._camera.endpoint(), name)
+        except LIB_ERRORS as e:
+            raise _translate(e)
+
+    def stream_counters(self):
+        """The stream counters of the deck, a DeckCounters of the frames since it booted. Raises CameraDeckError,
+        'unavailable' for a firmware without them."""
+        try:
+            if self._camera_contract is None:
+                # Valid for the connection, as this CameraDeck is
+                self._camera_contract = self._camera.endpoint().contract(CAMERA_CONTRACT)
+            contract = self._camera_contract
+            return DeckCounters(*(contract.get(path) for path in COUNTER_PATHS))
+        except ContractNotFoundError:
+            raise CameraDeckError('unavailable', 'This camera deck firmware does not count the frames of the stream')
         except LIB_ERRORS as e:
             raise _translate(e)
 

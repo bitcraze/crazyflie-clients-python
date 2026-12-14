@@ -43,6 +43,27 @@
        </widget>
       </item>
       <item>
+       <layout class="QHBoxLayout" name="countryRow">
+        <item>
+         <widget class="QLabel" name="countryLabel">
+          <property name="text"><string>Country</string></property>
+         </widget>
+        </item>
+        <item>
+         <widget class="QComboBox" name="countryCombo">
+          <property name="toolTip"><string>The country the camera deck is used in. It decides the Wifi channels the camera deck may scan, join and create a network on.</string></property>
+          <property name="sizePolicy"><sizepolicy hsizetype="Expanding" vsizetype="Fixed"><horstretch>1</horstretch><verstretch>0</verstretch></sizepolicy></property>
+         </widget>
+        </item>
+       </layout>
+      </item>
+      <item>
+       <widget class="QLabel" name="countryHintLabel">
+        <property name="visible"><bool>false</bool></property>
+        <property name="wordWrap"><bool>true</bool></property>
+       </widget>
+      </item>
+      <item>
        <widget class="QWidget" name="joinPanel">
         <layout class="QVBoxLayout" name="joinLayout">
          <property name="spacing"><number>10</number></property>
@@ -64,6 +85,12 @@
          </spacer>
         </item>
        </layout>
+      </item>
+      <item>
+       <widget class="QLabel" name="scanHintLabel">
+        <property name="visible"><bool>false</bool></property>
+        <property name="wordWrap"><bool>true</bool></property>
+       </widget>
       </item>
       <item>
        <widget class="QScrollArea" name="scanResultsScroll">

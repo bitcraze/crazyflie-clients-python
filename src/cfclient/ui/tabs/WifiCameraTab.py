@@ -41,21 +41,26 @@ from PyQt6 import uic
 from PyQt6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPalette, QPixmap
 from PyQt6.QtNetwork import QAbstractSocket, QNetworkInterface
-from PyQt6.QtWidgets import QAbstractButton, QApplication, QCheckBox, QFileDialog, QMessageBox, QPushButton
+from PyQt6.QtWidgets import (QAbstractButton, QApplication, QCheckBox, QFileDialog, QMessageBox, QPushButton,
+                             QSizePolicy, QSpacerItem)
 
 import cfclient
 
 from cflib.crazyflie.log import LogConfig
 
+from cfclient.utils import radio_wifi_channels as channels
 from cfclient.utils.camera_deck import output_size
+from cfclient.utils.stream_health import CAUSES, StreamHealth, quality
 from cfclient.utils.config import Config
 from cfclient.utils.input import JoystickReader
 from cfclient.utils.wifi_mode import WifiMode
 
 from cfclient.ui.tab_toolbox import TabToolbox
 from cfclient.ui.camera_deck_controller import CameraDeckController
-from cfclient.ui.camera_stream_controller import NO_ANSWER_MESSAGE, CameraStreamController
+from cfclient.ui.camera_stream_controller import CameraStreamController
+from cfclient.ui.radio_settings_reader import RadioSettingsReader
 from cfclient.ui.widgets.camera_settings import CameraSettingsPanel
+from cfclient.ui.widgets.link_health import LinkHealthPopup, breakdown_html, indicator_text
 from cfclient.ui.widgets.video_widget import VideoWidget
 from cfclient.utils.camera_recorder import next_recording_path
 
@@ -71,9 +76,11 @@ wifi_camera_tab_class = uic.loadUiType(cfclient.module_path +
 
 ICON_PATH = os.path.join(cfclient.module_path, 'ui', 'icons')
 
-# Signal strength (dBm) at or above which the signal is considered good/medium
-SIGNAL_GOOD_DBM = -60
-SIGNAL_MEDIUM_DBM = -75
+# The link indicator: what it is, and what clicking it does
+LINK_TOOLTIP = 'The Wifi signal of the camera deck, and how many frames of the video are dropped. Click for details.'
+OWN_NETWORK_TOOLTIP = ('The devices that joined the network of the camera deck, and how many frames of the video are '
+                       'dropped. Click for details.')
+STALLED_MESSAGE = 'No video from the camera deck'
 
 COLOR_RED = '#F01111'
 COLOR_STREAM = '#5CC059'
@@ -287,11 +294,21 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
         self._network = None
         self._deck_wifi = None      # what the deck says its Wifi is doing (a WifiStatus), None when it does not say
         self._signal_dbm = None
+        self._streaming = False
+        # The radio channel and speed the Crazyflie is flown on: the ones of the link over radio, and over USB the ones
+        # stored in the Crazyflie. None when not known.
+        self._radio = None
+        self._radio_reader = RadioSettingsReader(self._helper.cf, self)
+        self._radio_reader.radioSettingsRead.connect(self._radio_settings_read)
+        # How the video gets through, from the stream and the counters of the deck, see stream_health.py
+        self._health = StreamHealth()
+        self._link_popup = None
         self._signal_icons = {
             'good': QPixmap(os.path.join(ICON_PATH, 'good-signal.png')),
             'medium': QPixmap(os.path.join(ICON_PATH, 'medium-signal.png')),
             'bad': QPixmap(os.path.join(ICON_PATH, 'bad-signal.png')),
             'disabled': QPixmap(os.path.join(ICON_PATH, 'disabled-signal.png')),
+            'radio_overlap': QIcon(os.path.join(ICON_PATH, 'exclamation-triangle-fill.svg')).pixmap(16, 16),
         }
         self.set_signal_strength(None)
 
@@ -303,7 +320,6 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
             True: _tinted_pixmap('camera-video.svg', COLOR_CAMERA, 48),
             False: _tinted_pixmap('camera-video-off.svg', COLOR_CAMERA, 48),
         }
-        self._streaming = False
         self._video_sizes = None
         self._stream_error = ''
         self._deck_available = False    # a camera deck answers on the Crazyflie, so its settings can be changed
@@ -355,6 +371,10 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
         # The size of the video follows what is around it, so it is worked out again when that changes size
         self.commanderBox.installEventFilter(self)
         self.streamToolbar.installEventFilter(self)
+        # The link indicator opens the breakdown of where the frames go
+        for label in (self.signalIconLabel, self.signalStrengthLabel):
+            label.installEventFilter(self)
+            label.setCursor(Qt.CursorShape.PointingHandCursor)
         self._video_size_timer = QTimer(self)
         self._video_size_timer.setSingleShot(True)
         self._video_size_timer.setInterval(0)
@@ -408,21 +428,31 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
         label = self.videoPlaceholderHintLabel
         label.setWordWrap(True)       # the message can be longer than the video area is wide
         label.setMinimumWidth(HINT_MIN_WIDTH)
-        # A button for the messages that are solved in the Wifi dialog, which is the main window's
+        # A button to the Wifi dialog, which is the main window's. It is in the placeholder, so it is there whenever
+        # there is no video and a Crazyflie is connected (see _update_camera_status)
         self.wifiSettingsButton = QPushButton(WIFI_DIALOG_NAME)
         self.wifiSettingsButton.setStyleSheet(STYLE_DARK_BUTTON)
         self.wifiSettingsButton.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.wifiSettingsButton.setVisible(False)
+        self.wifiSettingsButton.setVisible(self._isConnected)
         self.wifiSettingsButton.clicked.connect(self.wifiSettingsRequested.emit)
+        # Room above the button, about a line of text, and without a message the room of the message too, so that
+        # the button is as far from what is above it whatever the message is
+        self._hint_spacer = QSpacerItem(0, 0, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        self.videoPlaceholderLayout.addItem(self._hint_spacer)
         self.videoPlaceholderLayout.addWidget(self.wifiSettingsButton, 0, Qt.AlignmentFlag.AlignHCenter)
 
-    def _set_placeholder_hint(self, text, wifi_settings=False):
-        """Show a message in the video area, with a button to the Wifi dialog when that is where it is solved"""
-        self.videoPlaceholderHintLabel.setText(text)
-        self.videoPlaceholderHintLabel.setVisible(bool(text))
-        button = getattr(self, 'wifiSettingsButton', None)
-        if button is not None:
-            button.setVisible(wifi_settings)
+    def _set_placeholder_hint(self, text):
+        """Show a message in the video area"""
+        label = self.videoPlaceholderHintLabel
+        label.setText(text)
+        label.setVisible(bool(text))
+        spacer = getattr(self, '_hint_spacer', None)
+        if spacer is not None:
+            line = label.fontMetrics().height()
+            # Without a message: also one line of text, and the gap the layout puts between it and the button
+            height = line if text else 2 * line + self.videoPlaceholderLayout.spacing()
+            spacer.changeSize(0, height, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+            self.videoPlaceholderLayout.invalidate()
 
     def _shutdown(self):
         self._stream_controller.stop_recording()
@@ -453,7 +483,8 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
         self._video.set_image(image)
 
     def _stream_stats_changed(self, fps, lost):
-        self._video.set_overlay('%.1f fps, %d lost' % (fps, lost))
+        # What is lost, and why, is in the link indicator
+        self._video.set_overlay('%.1f fps' % fps)
 
     def _stream_state_changed(self, state, message):
         logger.info('Video stream: %s %s', state, message)
@@ -471,13 +502,13 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
             self.set_streaming(True)
             self._update_stream_button()
         elif state == 'stalled':
-            self._video.set_overlay(message)
+            self._video.set_overlay(self._stalled_text(message))
         else:
             self.set_streaming(False)
             self._update_stream_button()
             if state == 'error':
                 self._show_deck_wifi()
-                self._set_placeholder_hint(message, wifi_settings=message == NO_ANSWER_MESSAGE)
+                self._set_placeholder_hint(message)
 
     def set_stream_size(self, width, height):
         """Show the video area for a stream of width x height pixels"""
@@ -541,6 +572,10 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
             self._place_video()
         elif obj in (self.commanderBox, self.streamToolbar) and event.type() == QEvent.Type.LayoutRequest:
             self._video_size_timer.start()
+        elif obj in (self.signalIconLabel, self.signalStrengthLabel) and \
+                event.type() == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+            self._show_link_popup()
+            return True
         return super().eventFilter(obj, event)
 
     def showEvent(self, event):
@@ -569,7 +604,15 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
 
     def set_streaming(self, streaming):
         """Show the streaming state. Recording is only possible while streaming"""
+        if streaming != getattr(self, '_streaming', None):
+            # Each stream is summed up on its own, and the counters of the deck are only read while it streams
+            self._health.reset()
+            controller = getattr(self, '_deck_controller', None)
+            if controller is not None:
+                controller.set_streaming(streaming)
         self._streaming = streaming
+        if hasattr(self, '_signal_icons'):
+            self._update_signal()
         self._video.setVisible(streaming)
         panel = getattr(self, '_camera_panel', None)
         if panel is not None:
@@ -836,20 +879,22 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
         self.videoPlaceholderTitleLabel.setAlignment(alignment)
         self.videoPlaceholderHintLabel.setAlignment(alignment)
         # Without a connection to the deck, tell how to set up the Wifi, which is done over USB
-        wifi_settings = False
         if ready:
             hint = self._stream_error or 'Press "Stream" to start video feed.'
         elif no_crazyflie:
             hint = NOT_CONNECTED_HINT
         elif not deck_connected:
             hint = WIFI_SETUP_HINT
-            wifi_settings = True
         elif mode == WifiMode.JOIN:
             hint = 'The camera deck is on %s.\nJoin it on this computer to see the video.' % (
                 '"%s"' % self._network if self._network else 'a network')
         else:
             hint = ''
-        self._set_placeholder_hint(hint, wifi_settings)
+        self._set_placeholder_hint(hint)
+        # The Wifi of the deck is set up over the Crazyflie, so the button is only there when one is connected
+        button = getattr(self, 'wifiSettingsButton', None)   # the status is shown once before the button is made
+        if button is not None:
+            button.setVisible(self._isConnected)
         self._update_stream_button()
 
     def set_signal_strength(self, dbm):
@@ -859,30 +904,90 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
         self._update_signal()
 
     def _update_signal(self):
-        # With only its own network the deck has no network to hear, so there is no signal to show
-        show = self._wifi_mode != WifiMode.CREATE
+        """The link indicator: the signal of the network the deck has joined, and while the video streams the share of
+        the frames that are dropped. Its color is the worse of the two."""
+        summary = self._health.summary() if self._streaming else None
+        own_network = self._wifi_mode == WifiMode.CREATE
+        _, clients = self._deck_channel_and_clients()
+        # With only its own network the deck has no network to hear: it tells the devices that joined it instead
+        show = not own_network or self._streaming or clients is not None
         self.signalIconLabel.setVisible(show)
         self.signalStrengthLabel.setVisible(show)
 
-        dbm = self._signal_dbm
-        if dbm is None:
-            quality = 'disabled'
-        elif dbm >= SIGNAL_GOOD_DBM:
-            quality = 'good'
-        elif dbm >= SIGNAL_MEDIUM_DBM:
-            quality = 'medium'
-        else:
-            quality = 'bad'
-        self.signalIconLabel.setPixmap(self._signal_icons[quality])
+        dbm = None if own_network else self._signal_dbm
+        dropped = summary.dropped if summary is not None else None
+        # Nobody on the deck's own network is nobody to see the video
+        level = 'bad' if own_network and clients == 0 else quality(dbm, dropped)
+        text = indicator_text(dbm, summary, clients if own_network else None)
+        overlap = self._radio_overlap()
+        if overlap is not None:
+            # The radio link to the Crazyflie matters more than the video, so this wins over the rest
+            level = 'radio_overlap'
+            text += ' \u00b7 Radio overlap'
+            self.signalIconLabel.setVisible(True)
+            self.signalStrengthLabel.setVisible(True)
+        self.signalIconLabel.setPixmap(self._signal_icons[level or 'disabled'])
+        self.signalStrengthLabel.setText(text)
 
-        # When the deck also has its own network, say which network the signal is for
-        # Only the value is shown to keep the status bar short, the rest is in the tooltip
-        self.signalStrengthLabel.setText('-- dBm' if dbm is None else '%d dBm' % dbm)
-        tooltip = 'Signal Strength'
+        tooltip = OWN_NETWORK_TOOLTIP if own_network else LINK_TOOLTIP
+        if overlap is not None:
+            tooltip = '%s %s\n\n%s' % (overlap[0], overlap[1], tooltip)
         if self._wifi_mode == WifiMode.BOTH:
-            tooltip = 'Signal Strength to %s' % (self._network or 'the network the deck joined')
+            tooltip += ' The signal is the one of %s.' % (self._network or 'the network the deck joined')
         self.signalIconLabel.setToolTip(tooltip)
         self.signalStrengthLabel.setToolTip(tooltip)
+        if self._link_popup is not None and self._link_popup.isVisible():
+            self._link_popup.set_html(self._breakdown())
+
+    def _deck_channel_and_clients(self):
+        """The Wifi channel the deck is on, and the devices that joined its own network, None when not known"""
+        status = self._deck_wifi
+        if status is None or status.state != 'got_ip':
+            return None, None
+        return getattr(status, 'channel', None), getattr(status, 'clients', None)
+
+    def _radio_settings_read(self, channel, speed):
+        """The radio settings stored in the Crazyflie were read, over USB"""
+        if self._isConnected and self._radio is None:
+            self._radio = (channel, speed)
+            self._update_signal()
+
+    def _radio_overlap(self):
+        """(headline, advice) when the Wifi channel of the deck may disturb the radio link to the Crazyflie, None when
+        it does not or that is not known"""
+        channel, _ = self._deck_channel_and_clients()
+        if self._radio is None or channel is None:
+            return None
+        return channels.overlap_text(channel, *self._radio)
+
+    def _breakdown(self):
+        summary = self._health.summary() if self._streaming else None
+        own_network = self._wifi_mode == WifiMode.CREATE
+        channel, clients = self._deck_channel_and_clients()
+        return breakdown_html(summary, None if own_network else self._signal_dbm, self._streaming, own_network,
+                              channel, clients, self._radio_overlap())
+
+    def _show_link_popup(self):
+        if self._link_popup is None:
+            self._link_popup = LinkHealthPopup(self)
+        self._link_popup.set_html(self._breakdown())
+        self._link_popup.show_at(self.signalStrengthLabel)
+
+    def _link_read(self, counters, rssi):
+        """The deck was read: its stream counters (None when not streaming or not counted) and the signal"""
+        self._signal_dbm = rssi
+        if self._streaming:
+            stats = self._stream_controller.stats()
+            if stats is not None:
+                self._health.add(time.monotonic(), counters, stats)
+        self._update_signal()
+
+    def _stalled_text(self, message):
+        """The message for a video that stopped coming, with why when that is known"""
+        summary = self._health.summary()
+        if summary is not None and summary.cause is not None:
+            return '%s. %s' % (message or STALLED_MESSAGE, CAUSES[summary.cause][1])
+        return message or STALLED_MESSAGE
 
     def _setup_camera_settings(self):
         self._camera_panel = panel = CameraSettingsPanel()
@@ -908,6 +1013,7 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
         self._deck_controller.wifiStatusChanged.connect(self._deck_wifi_changed)
         self._deck_controller.storeStatusChanged.connect(self._store_status_changed)
         self._deck_controller.storeActionFinished.connect(self._store_action_finished)
+        self._deck_controller.linkRead.connect(self._link_read)
         self._network_timer = QTimer(self)
         self._network_timer.setInterval(NETWORK_CHECK_MS)
         self._network_timer.timeout.connect(self._check_computer_network)
@@ -1201,6 +1307,9 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
 
     def connected(self, linkURI):
         self._isConnected = True
+        self._radio = channels.radio_of_uri(linkURI)
+        if self._radio is None and isinstance(linkURI, str) and linkURI.startswith('usb://'):
+            self._radio_reader.read()
         self._video.set_banner('')
         self._update_camera_status()
         self._update_settings_enabled()
@@ -1245,6 +1354,8 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
 
     def disconnected(self, linkURI):
         self._isConnected = False
+        self._radio = None
+        self._radio_reader.cancel()
         self._video.set_banner(DISCONNECTED_BANNER)
         self._deck_controller.disconnected()
         self._update_camera_status()

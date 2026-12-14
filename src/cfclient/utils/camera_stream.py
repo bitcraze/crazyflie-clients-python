@@ -65,7 +65,10 @@ REGISTER_AFTER_SILENCE = 2.0
 # The frame rate is the one of the frames of the last second or so
 FPS_WINDOW = 1.5
 
-StreamStats = namedtuple('StreamStats', 'frames lost fps bytes')
+# frames is the frames that were put together, lost the ones that could not be, and packets the packets that came.
+# packets_missing is the packets that never came of the frames that some packets came of: a frame needs all of its
+# packets, so a few lost packets lose many frames. All are counted from the start of the stream.
+StreamStats = namedtuple('StreamStats', 'frames lost fps bytes packets packets_missing', defaults=(0, 0))
 
 
 class FrameAssembler:
@@ -75,6 +78,8 @@ class FrameAssembler:
         self._frames = {}      # frame number -> (packet count, {packet number: data})
         self._newest = None
         self.lost = 0
+        self.packets = 0
+        self.packets_missing = 0
 
     def add(self, packet):
         """Add a packet. Returns (frame number, jpeg) when it completed a frame, else None."""
@@ -91,6 +96,8 @@ class FrameAssembler:
         known_count, parts = self._frames.setdefault(number, (count, {}))
         if known_count != count:
             return None
+        if index not in parts:
+            self.packets += 1
         parts[index] = packet[HEADER.size:]
         self._give_up_old_frames()
 
@@ -99,14 +106,17 @@ class FrameAssembler:
         del self._frames[number]
         # A newer frame has come, so the older ones that are not complete will not get complete
         for old in [n for n in self._frames if n < number]:
-            del self._frames[old]
-            self.lost += 1
+            self._give_up(old)
         return self._jpeg(number, parts, count)
 
     def _give_up_old_frames(self):
         for old in [n for n in self._frames if n < self._newest - KEEP_INCOMPLETE]:
-            del self._frames[old]
-            self.lost += 1
+            self._give_up(old)
+
+    def _give_up(self, number):
+        count, parts = self._frames.pop(number)
+        self.lost += 1
+        self.packets_missing += count - len(parts)
 
     def _jpeg(self, number, parts, count):
         data = b''.join(parts[i] for i in range(count))
@@ -157,7 +167,9 @@ class CameraStream:
             now = time.time()
             recent = [t for t in self._times if now - t <= FPS_WINDOW]
             fps = (len(recent) - 1) / (recent[-1] - recent[0]) if len(recent) > 1 else 0.0
-            return StreamStats(self._frames, self._assembler.lost, fps, self._bytes)
+            assembler = self._assembler
+            return StreamStats(self._frames, assembler.lost, fps, self._bytes, assembler.packets,
+                               assembler.packets_missing)
 
     def _register(self):
         try:

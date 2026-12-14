@@ -41,7 +41,8 @@ import time
 from ipaddress import IPv4Address
 from types import SimpleNamespace
 
-from cflib.crazyflie.apiservice import ApiserviceErrorCode, EndpointError, TrustedLinkRequiredError, ValueType
+from cflib.crazyflie.apiservice import (ApiserviceErrorCode, ContractNotFoundError, EndpointError,
+                                        TrustedLinkRequiredError, ValueType)
 from cflib.crazyflie.apiservice_codec import (NO_ARG, MessageKind, Step, TypedValue, build_cmd, build_set,
                                               check_script_name, encode_step)
 from cflib.crazyflie.apiservice_storage import ScriptInfo, StoreFullError, TargetOfflineError
@@ -51,10 +52,13 @@ from cflib.crazyflie.wifi import (AccessPoint, IpInfo, WifiAuth, WifiConnectErro
 
 from cfclient.utils.camera_deck import (AE_PERIODS_MAX, AE_PERIODS_MIN, AE_RANGE_MAX, AE_SPEED_MAX, AE_ZONE_COUNT,
                                         AE_ZONE_WEIGHT_MAX, AWB_FINE_SPEED_MAX, AWB_MIN_BRIGHTNESS_MAX,
-                                        AWB_TOLERANCE_MAX, DEFAULT_FRAMING, ENDPOINT_PATH, EXPOSURE_MAX_US,
+                                        AWB_TOLERANCE_MAX, CAMERA_CONTRACT, DEFAULT_FRAMING, ENDPOINT_PATH,
+                                        EXPOSURE_MAX_US,
                                         GAIN_ANALOG_MAX, GAIN_ANALOG_MIN, GAIN_DIGITAL_VALUES, GAIN_MAX_RAW,
                                         NOISE_REDUCTION_STRENGTH_MAX, SHARPNESS_MAX, CameraDeck,
                                         check_framing)
+from cfclient.utils.camera_wifi import COUNTRIES, ap_channels, country_channels
+from cfclient.utils.stream_health import COUNTER_PATHS
 
 __author__ = 'Bitcraze AB'
 __all__ = ['FakeCameraEndpoint', 'FakeCrazyflie', 'FakeStorage', 'FakeWifi', 'DEFAULT_ACCESS_POINTS', 'fake_deck']
@@ -143,6 +147,9 @@ class FakeCameraEndpoint:
             'camera.lens_shading': False,
             'camera.lens_shading_gains': bytes(16),
                     }
+        # The stream counters, see advance_stream()
+        for path in COUNTER_PATHS:
+            self._state['camera.' + path] = 0
         self._state['camera.frame_rate'] = 0
         self._types = {
             'camera.color': ValueType.BOOL,
@@ -183,6 +190,26 @@ class FakeCameraEndpoint:
             'camera.lens_shading': ValueType.BOOL,
             'camera.lens_shading_gains': ValueType.BYTES,
         }
+        for path in COUNTER_PATHS:
+            self._types['camera.' + path] = ValueType.U32
+
+    def contract(self, contract, timeout=None):
+        """The binding of the camera paths, like ApiserviceEndpoint.contract of cflib. A deck without the counters
+        (without has them) is an older firmware, which has no contract either."""
+        if contract != CAMERA_CONTRACT or any('camera.' + path in self._without for path in COUNTER_PATHS):
+            raise ContractNotFoundError(contract, [])
+        return SimpleNamespace(get=lambda path, timeout=None: self.get('camera.' + path, timeout),
+                               path=lambda path: 'camera.' + path, endpoint=self)
+
+    def advance_stream(self, encoded, sent=None, **dropped):
+        """Count frames like the deck does while it streams: encoded made, sent of them sent (all that are not
+        dropped when not given), and dropped by reason (link_stalled, no_memory, send_error, invalid)"""
+        for reason, count in dropped.items():
+            self._state['camera.' + getattr(COUNTER_PATHS, reason)] += count
+        if sent is None:
+            sent = encoded - sum(dropped.values())
+        self._state['camera.frames_encoded'] += encoded
+        self._state['camera.frames_sent'] += sent
 
     def is_ready(self, timeout=None):
         return True
@@ -229,6 +256,7 @@ class FakeCameraEndpoint:
             'camera.white_balance_red_gain': self._set_gain,
             'camera.white_balance_blue_gain': self._set_gain,
             'camera.auto_white_balance_scene_color': self._set_read_only,
+            **{'camera.' + path: self._set_read_only for path in COUNTER_PATHS},
             'camera.auto_white_balance_fine_speed': self._limited(AWB_FINE_SPEED_MAX),
             'camera.auto_white_balance_tolerance': self._limited(AWB_TOLERANCE_MAX),
             'camera.auto_white_balance_min_brightness': self._limited(AWB_MIN_BRIGHTNESS_MAX),
@@ -488,6 +516,8 @@ class FakeContract:
     def set(self, path, value, value_type=None, timeout=None, *, stored=False, secret=False):
         self._wifi.check_trusted()
         self._wifi.calls.append(('set', path))
+        if self.namespace == 'wifi' and path == 'country' and value not in COUNTRIES:
+            raise _error(ApiserviceErrorCode.INVALID_VALUE, 'unknown country')
         self.values[path] = value
 
 
@@ -495,7 +525,8 @@ class FakeContracts:
     """What camera_wifi.Contracts is on a Crazyflie: the contracts of the fake Wifi, and a store for the scripts"""
 
     def __init__(self, wifi):
-        self.wifi = FakeContract(wifi, 'wifi', {'mode': 0, 'ssid': b'', 'ap_channel': 6, 'fail_reason': 0})
+        self.wifi = FakeContract(wifi, 'wifi', {'mode': 0, 'ssid': b'', 'ap_channel': 6, 'fail_reason': 0,
+                                                'country': 'WW', 'rssi': 0, 'channel': 0, 'ap_clients': 0})
         self.network = FakeContract(wifi, 'network', {'ipv4.mode': 1})
         self.storage = FakeStorage(None)
 
@@ -529,6 +560,7 @@ class FakeWifi:
         self._state = join_state if join_state is not None else WifiState.DISCONNECTED
         self._ssid = b''
         self._password = ''
+        self._country = 'WW'
         self.calls = []
 
     def check_trusted(self):
@@ -547,9 +579,12 @@ class FakeWifi:
         time.sleep(self._scan_seconds)
         if self._scan_fails:
             raise WifiScanError('The scan failed on the deck')
+        # The deck scans the channels of its country, which a scan takes while the deck is not on a network
+        self._country = self.contracts.wifi.values['country']
         found = [AccessPoint(name.encode(), rssi, channel, WifiAuth(security), bytes(int(part, 16) for part in
                                                                                      address.split(':')))
-                 for name, rssi, channel, security, address in self._access_points]
+                 for name, rssi, channel, security, address in self._access_points
+                 if channel in country_channels(self._country)]
         return sorted(found, key=lambda ap: ap.rssi, reverse=True)
 
     def set_credentials(self, ssid, password):
@@ -573,6 +608,9 @@ class FakeWifi:
         if not self._ssid:
             raise _error(ApiserviceErrorCode.COMMAND_REJECTED, 'no SSID set')
         access_point = wifi['mode'] == 1
+        if access_point and wifi['ap_channel'] not in ap_channels(wifi['country']):
+            raise _error(ApiserviceErrorCode.COMMAND_REJECTED, 'the channel is not one of the country')
+        self._country = wifi['country']
         # The checks the deck makes of the settings together
         if network['ipv4.mode'] == 1 and access_point:
             raise _error(ApiserviceErrorCode.COMMAND_REJECTED, 'auto needs a DHCP server on the network')
@@ -597,11 +635,13 @@ class FakeWifi:
         time.sleep(self._join_seconds)
         self._access_point = access_point
         if access_point:
+            self.contracts.wifi.values['channel'] = wifi['ap_channel']
             self._state, self._has_address = WifiState.CONNECTED, True
             self._address = IpInfo(IPv4Address(network['ipv4.static_address']), IPv4Address('255.255.255.0'),
                                    IPv4Address('0.0.0.0'), IPv4Address('0.0.0.0'))
             return self._address.ip
-        known = [ap for ap in self._access_points if ap[0].encode() == self._ssid]
+        known = [ap for ap in self._access_points if ap[0].encode() == self._ssid
+                 and ap[2] in country_channels(self._country)]
         reason = None
         if not known:
             reason = WifiFailReason.AP_NOT_FOUND
@@ -614,6 +654,7 @@ class FakeWifi:
             self.contracts.wifi.values['fail_reason'] = int(reason)
             raise WifiConnectError(reason)
         self._state, self._has_address = WifiState.CONNECTED, True
+        self.contracts.wifi.values['channel'] = known[0][2]
         if network['ipv4.mode'] == 2:
             self._address = IpInfo(IPv4Address(network['ipv4.static_address']),
                                    IPv4Address(ipaddress.IPv4Network(
@@ -626,6 +667,7 @@ class FakeWifi:
     def disconnect(self):
         self.check_trusted()
         self.calls.append(('disconnect',))
+        self.contracts.wifi.values.update(channel=0, ap_clients=0)
         self._state = WifiState.DISCONNECTED
         self._has_address = False
         self._access_point = False
