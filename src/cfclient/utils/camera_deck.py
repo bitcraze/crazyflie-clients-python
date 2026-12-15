@@ -49,15 +49,15 @@ from cflib.crazyflie.apiservice import (ApiserviceBusyError, ApiserviceDisconnec
                                         EndpointError, FirmwareErrno,
                                         EndpointNotReadyError, TrustedLinkRequiredError, UnexpectedResponseError,
                                         UnknownEndpointError)
-from cflib.crazyflie.apiservice import ContractNotFoundError, ValueType
+from cflib.crazyflie.apiservice import ValueType
 from cflib.crazyflie.apiservice_codec import MalformedValueError
-from cflib.crazyflie.camera import (ENDPOINT_PATH, GAMMA_INPUTS, CameraFraming, Factor, LensShadingGains, Rect,
-                                    Rgb)
+from cflib.crazyflie.camera import (CAMERA_CONTRACT, GAMMA_INPUTS, CameraFraming, CameraNotFoundError, Factor,
+                                    LensShadingGains, Rect, Rgb)
 
 from cfclient.utils.stream_health import COUNTER_PATHS, DeckCounters
 
 __author__ = 'Bitcraze AB'
-__all__ = ['ENDPOINT_PATH', 'CameraDeck', 'CameraDeckError', 'CameraFraming', 'DEFAULT_FRAMING', 'check_framing',
+__all__ = ['CAMERA_CONTRACT', 'CameraDeck', 'CameraDeckError', 'CameraFraming', 'DEFAULT_FRAMING', 'check_framing',
            'crop_steps', 'output_size', 'WIFI_SCRIPT', 'GAMMA_INPUTS', 'LensShadingGains', 'Rgb', 'valid_scales',
            'SETTINGS', 'FRAME_RATE_MIN', 'FRAME_RATE_NO_LIMIT']
 
@@ -71,8 +71,8 @@ WIFI_SCRIPT = 'cfc.0_wifi'
 NO_ANSWER_ERRNOS = frozenset((FirmwareErrno.ETIMEDOUT, FirmwareErrno.EIO, FirmwareErrno.ECONNRESET,
                               FirmwareErrno.ENOTCONN))
 NO_ANSWER_MESSAGE = 'The camera deck does not answer. Switch the Crazyflie off and on to restart it.'
-# The contract of the camera paths of the deck. TODO: the stream counters are read here until cflib has them.
-CAMERA_CONTRACT = 'bcCam.camera@0.1'
+NOT_READY_MESSAGE = ('The camera deck is not ready. Is it powered and connected to the Crazyflie? It can take a '
+                     'moment after it is switched on.')
 
 # The view of the sensor that the picture is cut from, (0, 0) is the top left corner
 VIEW_WIDTH = 1280
@@ -143,6 +143,9 @@ SATURATION_MAX_RAW = 255
 SATURATION_MAX = SATURATION_MAX_RAW / SATURATION_UNIT
 SHARPNESS_MAX = 1023
 NOISE_REDUCTION_STRENGTH_MAX = 63
+# The quality of the JPEG encoder: higher is a better picture and larger frames. Setting it restarts the encoder.
+JPEG_QUALITY_MIN = 1
+JPEG_QUALITY_MAX = 100
 
 # The color matrix is 3 rows (Y, Cb, Cr) of 3 factors (red, green, blue), 256 is 1. The gamma curve is the output for
 # each of GAMMA_INPUTS. The lens shading gains are 4 quadrants for each of the 4 colors of the sensor.
@@ -154,8 +157,9 @@ LENS_SHADING_QUADRANTS = 4
 LENS_SHADING_GAIN_MAX = 127
 
 # What a camera deck starts with, for going back to it: the reset values of the sensor, read from a deck that had just
-# been switched on, and the color matrix of the firmware
+# been switched on, and the color matrix and JPEG quality of the firmware
 PICTURE_DEFAULTS = {
+    'jpeg_quality': 40,
     'awb_speed': 120,
     'awb_fine_speed': 2,
     'awb_tolerance': 0,
@@ -338,6 +342,7 @@ SETTINGS = {s.name: s for s in (
     Setting('awb_scene_color', 'auto_white_balance_scene_color', None, _identity),
     Setting('color_matrix', 'color_matrix', _matrix_to_lib, _identity),
     Setting('saturation', 'saturation', _saturation_to_wire, lambda raw: raw / SATURATION_UNIT),
+    Setting('jpeg_quality', 'jpeg_quality', int, int),
     Setting('sharpness', 'sharpness', int, int),
     Setting('noise_reduction', 'noise_reduction', bool, bool),
     Setting('noise_reduction_strength', 'noise_reduction_strength', int, int),
@@ -350,12 +355,21 @@ SETTINGS = {s.name: s for s in (
 LIB_ERRORS = (ApiserviceError, MalformedValueError, ValueError, TypeError)
 
 
+def _skipped(error):
+    """The (endpoint, error) of the endpoints that a search for a contract could not read. cf.camera raises
+    CameraNotFoundError from the ContractNotFoundError that has them."""
+    skipped = getattr(error, 'skipped', None)
+    if skipped is None and error.__cause__ is not None:
+        return _skipped(error.__cause__)
+    return skipped or ()
+
+
 def no_answer(error):
     """If an error of cflib says that the deck does not answer. Looking for a contract skips an endpoint that does not
     answer, and then says that no endpoint has the contract, with why in skipped."""
     if isinstance(error, CrazyflieApiserviceError):
         return getattr(error, 'errno', None) in NO_ANSWER_ERRNOS
-    return any(no_answer(skipped) for _, skipped in getattr(error, 'skipped', ()) or ())
+    return any(no_answer(skipped) for _, skipped in _skipped(error))
 
 
 def _translate(error):
@@ -380,13 +394,15 @@ def _translate(error):
         # The setting is of another type on the deck, as in an older firmware: it would be set wrong
         return CameraDeckError('unavailable', 'The camera deck has this in another way than this client, update '
                                               'the camera deck or the client')
-    if isinstance(error, UnknownEndpointError):
+    if isinstance(error, CameraNotFoundError) and _skipped(error):
+        # The deck is there but did not answer the search, as while it starts up
+        return CameraDeckError('busy', NOT_READY_MESSAGE)
+    if isinstance(error, (CameraNotFoundError, UnknownEndpointError)):
         return CameraDeckError('unavailable', 'No camera deck found on this Crazyflie')
     if isinstance(error, ApiserviceTimeoutError):
         return CameraDeckError('timeout', 'No answer from the camera deck, the change may or may not have been made')
     if isinstance(error, EndpointNotReadyError):
-        return CameraDeckError('busy', 'The camera deck is not ready. Is it powered and connected to the Crazyflie? '
-                                       'It can take a moment after it is switched on.')
+        return CameraDeckError('busy', NOT_READY_MESSAGE)
     if isinstance(error, ApiserviceBusyError):
         return CameraDeckError('busy', 'The camera deck is busy, try again')
     if isinstance(error, ApiserviceDisconnectedError):
@@ -401,26 +417,45 @@ class CameraDeck:
     UI has to call them from a thread of its own.
     """
 
-    def __init__(self, camera, storage=None):
+    def __init__(self, camera, storage=None, endpoint_path=None):
         self._camera = camera
         self._storage = storage
-        self._camera_contract = None
+        self._endpoint_path = endpoint_path
 
     @classmethod
     def from_crazyflie(cls, cf):
-        """The camera deck of a connected Crazyflie, None if it has none or the firmware has no API service"""
+        """The camera deck of a connected Crazyflie, None if it has none or the firmware has no API service.
+
+        The deck is found by its contract, which it has to answer for. Raises CameraDeckError ('busy' or 'no_answer')
+        when a deck is there but did not answer, as while it starts up: try again in a moment."""
         camera = getattr(cf, 'camera', None)
         if camera is None:
             return None
         try:
-            return cls(camera, cf.apiservice.storage) if camera.is_present() else None
+            binding = camera.binding()
+        except CameraNotFoundError as e:
+            if _skipped(e):
+                raise _translate(e)
+            return None
         except ApiserviceError as e:
             logger.warning('Could not look for the camera deck: %s', e)
             return None
+        return cls(camera, cf.apiservice.storage, binding.endpoint.path)
 
     @property
     def camera(self):
         return self._camera
+
+    @property
+    def endpoint_path(self):
+        """The path of the deck in the catalog of the Crazyflie, which is what its scripts are stored for. Kept from
+        when the deck was found, so that the store can be used while the deck is not up."""
+        if self._endpoint_path is None:
+            try:
+                self._endpoint_path = self._camera.endpoint().path
+            except LIB_ERRORS as e:
+                raise _translate(e)
+        return self._endpoint_path
 
     @property
     def storage(self):
@@ -441,15 +476,13 @@ class CameraDeck:
         """The stream counters of the deck, a DeckCounters of the frames since it booted. Raises CameraDeckError,
         'unavailable' for a firmware without them."""
         try:
-            if self._camera_contract is None:
-                # Valid for the connection, as this CameraDeck is
-                self._camera_contract = self._camera.endpoint().contract(CAMERA_CONTRACT)
-            contract = self._camera_contract
-            return DeckCounters(*(contract.get(path) for path in COUNTER_PATHS))
-        except ContractNotFoundError:
-            raise CameraDeckError('unavailable', 'This camera deck firmware does not count the frames of the stream')
+            return DeckCounters(*(getattr(self._camera, path).get() for path in COUNTER_PATHS))
         except LIB_ERRORS as e:
-            raise _translate(e)
+            error = _translate(e)
+            if error.kind == 'unavailable':
+                raise CameraDeckError('unavailable', 'This camera deck firmware does not count the frames of the '
+                                                     'stream')
+            raise error
 
     def record(self, script, name, value):
         """Add a setting, with a value of the UI, to a script that is being recorded for the store of the Crazyflie.
@@ -469,15 +502,15 @@ class CameraDeck:
         except LIB_ERRORS as e:
             raise _translate(e)
 
-    @staticmethod
-    def _record_step(script, lib, value):
+    def _record_step(self, script, lib, value):
         """A SET of a setting of cflib in a script. cflib has no call for it, the step is made from the path, the type
-        on the wire and the encoding of the setting."""
+        on the wire and the encoding of the setting. The path of a setting of cflib is in the namespace of the camera
+        contract ('color'), and the script needs the full path on the deck ('camera.color')."""
         # TODO: ask cflib for a public way to record a setting, this uses its encoder
         if isinstance(value, bool) and lib.value_type not in (ValueType.BOOL,):
             raise TypeError('%s takes an int, not a bool' % lib.path)
         encode = getattr(lib, '_encode', None)
-        script.set(lib.path, encode(value) if encode else value, lib.value_type)
+        script.set(self._camera.binding().path(lib.path), encode(value) if encode else value, lib.value_type)
 
     def _lib_setting(self, name):
         """The Setting of the UI and the setting of cflib it is. A setting that this cflib does not have yet is not

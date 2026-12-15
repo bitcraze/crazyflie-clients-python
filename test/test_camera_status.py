@@ -80,15 +80,16 @@ class JoiningTest(unittest.TestCase):
         self.assertIsNone(CameraWifi.joining)
 
 
-def tab(status=None, deck_connected=False, mode=WifiMode.JOIN, network=None, pc_connected=True,
-        crazyflie=True):
+def tab(status=None, deck_connected=False, mode=WifiMode.JOIN, network=None, pc_on_network=True,
+        crazyflie=True, own_network=None, clients=None):
     return SimpleNamespace(_isConnected=crazyflie, _wifi_mode=mode, _deck_wifi=status,
-                           _deck_connected=deck_connected, _network=network, _own_network=None,
-                           _pc_connected=pc_connected)
+                           _deck_connected=deck_connected, _network=network, _own_network=own_network,
+                           _pc_on_network=pc_on_network, _deck_channel_and_clients=lambda: (6, clients))
 
 
 def text(**kwargs):
-    return tab_module.WifiCameraTab._camera_status_text(tab(**kwargs))
+    """The connection part of the status, as (kind, text)"""
+    return tuple(tab_module.WifiCameraTab._camera_status(tab(**kwargs)))
 
 
 def status(state, ssid='QuatroGansos', ip='0.0.0.0'):
@@ -97,28 +98,36 @@ def status(state, ssid='QuatroGansos', ip='0.0.0.0'):
 
 class StatusTextTest(unittest.TestCase):
     def test_without_a_word_from_the_deck(self):
-        self.assertEqual(text(), 'Not connected to camera deck')
+        self.assertEqual(text(), ('info', 'Camera deck not connected'))
 
     def test_without_a_crazyflie(self):
-        self.assertEqual(text(crazyflie=False), 'Not connected to a Crazyflie')
+        self.assertEqual(text(crazyflie=False), ('info', 'Connect a Crazyflie'))
 
     def test_a_deck_that_is_on_no_network(self):
-        self.assertEqual(text(status=status('disconnected', ssid='')), 'Camera deck is not on a network')
+        self.assertEqual(text(status=status('disconnected', ssid='')), ('info', 'Camera deck is not on Wifi'))
 
     def test_a_deck_that_is_joining(self):
-        self.assertIn('joining the network "QuatroGansos"', text(status=status('connecting')))
+        self.assertEqual(text(status=status('connecting')), ('info', 'Camera deck is joining "QuatroGansos"...'))
 
-    def test_a_deck_that_could_not_join(self):
-        self.assertIn('could not join', text(status=status('failed')))
+    def test_a_deck_that_could_not_join_is_something_to_do(self):
+        self.assertEqual(text(status=status('failed')), ('warn', 'Camera deck could not join "QuatroGansos"'))
 
-    def test_a_deck_on_a_network(self):
+    def test_a_deck_on_a_network_is_the_network(self):
         self.assertEqual(text(status=status('got_ip', ip='192.168.68.126'), deck_connected=True,
-                              network='QuatroGansos'), 'Connected to: QuatroGansos')
+                              network='QuatroGansos'), ('ok', 'QuatroGansos'))
 
-    def test_a_computer_that_is_not_on_the_network_is_told_to_join_it(self):
+    def test_a_computer_that_seems_to_be_on_another_network_is_not_held_back(self):
+        # Bitcraze_dev and Bitcraze can be two networks that the router connects: only trying the video tells
         said = text(status=status('got_ip', ip='192.168.6.17'), deck_connected=True, network='Bitcraze_dev',
-                    pc_connected=False)
-        self.assertEqual(said, 'Camera deck is on "Bitcraze_dev". Join it on this computer.')
+                    pc_on_network=False)
+        self.assertEqual(said, ('ok', 'Bitcraze_dev'))
+
+    def test_the_own_network_of_the_deck_says_who_joined_it(self):
+        own = dict(status=status('got_ip', ssid='cf-cam', ip='192.168.4.1'), deck_connected=True,
+                   mode=WifiMode.CREATE, own_network='cf-cam')
+        self.assertEqual(text(clients=1, **own), ('ok', 'cf-cam \u00b7 1 device'))
+        self.assertEqual(text(clients=None, **own), ('ok', 'cf-cam'))
+        self.assertEqual(text(clients=0, pc_on_network=False, **own), ('ok', 'cf-cam \u00b7 no devices'))
 
 
 class DeckAddressTest(unittest.TestCase):
@@ -135,9 +144,9 @@ class DeckAddressTest(unittest.TestCase):
 
 
 class StreamButtonTest(unittest.TestCase):
-    def button(self, deck_connected, pc_connected, streaming=False, state='stopped', crazyflie=True):
+    def button(self, deck_connected, pc_on_network, streaming=False, state='stopped', crazyflie=True):
         button = mock.Mock()
-        fake = SimpleNamespace(streamButton=button, _deck_connected=deck_connected, _pc_connected=pc_connected,
+        fake = SimpleNamespace(streamButton=button, _deck_connected=deck_connected, _pc_on_network=pc_on_network,
                                _isConnected=crazyflie, _streaming=streaming,
                                _stream_controller=mock.Mock(**{'state.return_value': state}))
         tab_module.WifiCameraTab._update_stream_button(fake)
@@ -149,10 +158,10 @@ class StreamButtonTest(unittest.TestCase):
         self.assertFalse(enabled)
         self.assertIn('not on a Wifi network', reason)
 
-    def test_disabled_when_the_computer_is_not_on_the_network(self):
+    def test_enabled_when_the_computer_seems_to_be_on_another_network(self):
         enabled, reason = self.button(True, False)
-        self.assertFalse(enabled)
-        self.assertIn('This computer', reason)
+        self.assertTrue(enabled)
+        self.assertEqual(reason, 'Start the video')
 
     def test_enabled_when_both_are_on_the_network(self):
         self.assertTrue(self.button(True, True)[0])
@@ -195,7 +204,7 @@ class NotConnectedTest(unittest.TestCase):
         self.assertEqual(t.videoPlaceholderTitleLabel.text(), tab_module.NOT_CONNECTED_TITLE)
         self.assertEqual(t.videoPlaceholderHintLabel.text(), tab_module.NOT_CONNECTED_HINT)
         self.assertTrue(t.wifiSettingsButton.isHidden())             # the Wifi is set up over the Crazyflie
-        self.assertTrue(t.wifiDeckLabel.isHidden() and t.wifiPcLabel.isHidden())
+        self.assertTrue(t.wifiDeckLabel.isHidden())
 
     def test_the_video_is_replaced_by_the_placeholder_when_the_crazyflie_is_lost(self):
         t = self.tab
@@ -278,7 +287,7 @@ class NotConnectedTest(unittest.TestCase):
         self.assertFalse(t.commanderTakeOffButton.isEnabled())
 
     def test_the_strip_says_that_there_is_no_crazyflie(self):
-        self.assertEqual(self.tab.connectionStatusLabel.text(), 'Not connected to a Crazyflie')
+        self.assertEqual(self.tab.connectionStatusLabel.text(), 'Connect a Crazyflie')
 
     def test_the_message_is_centered_and_the_checklist_is_not(self):
         t = self.tab
@@ -321,7 +330,7 @@ class NotConnectedTest(unittest.TestCase):
         asked = []
         t.wifiSettingsRequested.connect(lambda: asked.append(True))
         self.assertFalse(t.wifiSettingsButton.isHidden())
-        self.assertEqual(t.wifiSettingsButton.text(), 'Connect to Wifi Camera')
+        self.assertEqual(t.wifiSettingsButton.text(), 'Wifi Camera Settings')
         t.wifiSettingsButton.click()
         self.assertEqual(asked, [True])
 
@@ -335,7 +344,7 @@ class NotConnectedTest(unittest.TestCase):
         t._isConnected = True
         t._stream_state_changed('error', 'Could not reach the camera deck: Network is unreachable')
         self.assertFalse(t.wifiSettingsButton.isHidden())
-        t._deck_connected = t._pc_connected = True
+        t._deck_connected = t._pc_on_network = True
         t._update_camera_status()
         self.assertFalse(t.wifiSettingsButton.isHidden())
 

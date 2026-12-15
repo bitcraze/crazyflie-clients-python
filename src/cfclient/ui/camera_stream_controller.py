@@ -53,7 +53,7 @@ logger = logging.getLogger(__name__)
 # How long the first frame is waited for, in seconds, before it is told that the deck does not answer
 WAIT_SECONDS = 8.0
 NO_ANSWER_MESSAGE = ('The camera deck does not answer. It may have lost the network: check its Wifi in '
-                     '"Connect to Wifi Camera", or switch the camera deck off and on.')
+                     '"Wifi Camera Settings", or switch the camera deck off and on.')
 STALL_SECONDS = 3.0
 STATS_INTERVAL_MS = 500
 

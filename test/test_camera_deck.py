@@ -8,9 +8,9 @@ import unittest
 from cflib.crazyflie.apiservice import ValueType
 
 from cfclient.utils import camera_deck
-from cfclient.utils.camera_deck import (DEFAULT_FRAMING, CameraDeckError, CameraFraming, LensShadingGains,
+from cfclient.utils.camera_deck import (DEFAULT_FRAMING, CameraDeck, CameraDeckError, CameraFraming, LensShadingGains,
                                         check_framing, crop_steps, output_size, valid_scales)
-from cfclient.utils.camera_deck_fake import ROW_US, FakeCameraEndpoint, _pack_framing, fake_deck
+from cfclient.utils.camera_deck_fake import ROW_US, FakeCameraEndpoint, FakeCrazyflie, _pack_framing, fake_deck
 
 
 class FramingTest(unittest.TestCase):
@@ -361,6 +361,62 @@ class CameraDeckTest(unittest.TestCase):
         with self.assertRaises(CameraDeckError) as raised:
             self.deck.get('brightness')
         self.assertEqual(raised.exception.kind, 'unavailable')
+
+
+class FindTest(unittest.TestCase):
+    """The deck is found by its contract, which it has to answer for"""
+
+    def test_a_deck_that_answers_is_found_with_its_path(self):
+        cf = FakeCrazyflie(FakeCameraEndpoint())
+        deck = CameraDeck.from_crazyflie(cf)
+        self.assertIsNotNone(deck)
+        self.assertEqual(deck.endpoint_path, 'deck:bcCam')
+
+    def test_no_deck_is_none(self):
+        endpoint = FakeCameraEndpoint()
+        cf = FakeCrazyflie(endpoint)
+        cf.apiservice.contract = lambda contract, timeout=None: endpoint.contract('other@0.1', timeout)
+        self.assertIsNone(CameraDeck.from_crazyflie(cf))
+
+    def test_a_deck_that_starts_up_is_not_ready(self):
+        from cflib.crazyflie.apiservice import EndpointNotReadyError
+        endpoint = FakeCameraEndpoint()
+        endpoint.unreadable = EndpointNotReadyError('deck:bcCam is not ready')
+        with self.assertRaises(CameraDeckError) as raised:
+            CameraDeck.from_crazyflie(FakeCrazyflie(endpoint))
+        self.assertEqual(raised.exception.kind, 'busy')
+
+    def test_a_deck_that_does_not_answer_says_to_restart_it(self):
+        from cflib.crazyflie.apiservice import CrazyflieApiserviceError, FirmwareErrno
+        endpoint = FakeCameraEndpoint()
+        endpoint.unreadable = CrazyflieApiserviceError(FirmwareErrno.ETIMEDOUT, False)
+        with self.assertRaises(CameraDeckError) as raised:
+            CameraDeck.from_crazyflie(FakeCrazyflie(endpoint))
+        self.assertEqual(raised.exception.kind, 'no_answer')
+
+    def test_a_recorded_setting_has_the_full_path_of_the_deck(self):
+        deck = fake_deck()
+        script = deck.stored('cfc.test')
+        deck.record(script, 'color_mode', 'grayscale')
+        self.assertEqual([step[1] for step in script.steps], ['camera.color'])
+
+
+class JpegQualityDeckTest(unittest.TestCase):
+    def test_it_is_read_and_set(self):
+        deck = fake_deck()
+        self.assertEqual(deck.get('jpeg_quality'), 40)
+        deck.apply('jpeg_quality', 75)
+        self.assertEqual(deck.get('jpeg_quality'), 75)
+
+    def test_a_value_out_of_range_is_refused(self):
+        deck = fake_deck()
+        with self.assertRaises(CameraDeckError) as raised:
+            deck.apply('jpeg_quality', 0)
+        self.assertEqual(raised.exception.kind, 'rejected')
+
+    def test_a_firmware_without_it_says_it_is_unavailable(self):
+        _, unavailable, _ = fake_deck(FakeCameraEndpoint(without=('camera.jpeg_quality',))).read_all()
+        self.assertIn('jpeg_quality', unavailable)
 
 
 if __name__ == '__main__':

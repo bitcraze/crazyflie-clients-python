@@ -310,5 +310,29 @@ class ControllerTest(unittest.TestCase):
             self.assertIn(name, names)
 
 
+class JpegQualityRowTest(unittest.TestCase):
+    def test_it_is_the_first_row_of_image_quality(self):
+        panel = CameraSettingsPanel()
+        section = next(s for s in panel.findChildren(AccordionSection) if s._toggle.text() == 'Image Quality')
+        first = section.content_layout.itemAt(0).widget()
+        self.assertIs(first, panel._rows['jpeg_quality'])
+
+    def test_a_drag_is_sent_once_when_it_is_let_go(self):
+        panel, sent = panel_with_signals()
+        slider = panel._controls['jpeg_quality']
+        slider.setSliderDown(True)
+        for value in (50, 60, 70):
+            slider.setSliderPosition(value)
+        self.assertEqual(sent, [])
+        slider.setSliderDown(False)
+        self.assertEqual(sent, [('jpeg_quality', 70)])
+
+    def test_a_value_of_the_deck_is_shown_without_being_sent(self):
+        panel, sent = panel_with_signals()
+        panel.set_values({'jpeg_quality': 65})
+        self.assertEqual(panel._controls['jpeg_quality'].value(), 65)
+        self.assertEqual(sent, [])
+
+
 if __name__ == '__main__':
     unittest.main()

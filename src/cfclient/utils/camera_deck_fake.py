@@ -52,9 +52,10 @@ from cflib.crazyflie.wifi import (AccessPoint, IpInfo, WifiAuth, WifiConnectErro
 
 from cfclient.utils.camera_deck import (AE_PERIODS_MAX, AE_PERIODS_MIN, AE_RANGE_MAX, AE_SPEED_MAX, AE_ZONE_COUNT,
                                         AE_ZONE_WEIGHT_MAX, AWB_FINE_SPEED_MAX, AWB_MIN_BRIGHTNESS_MAX,
-                                        AWB_TOLERANCE_MAX, CAMERA_CONTRACT, DEFAULT_FRAMING, ENDPOINT_PATH,
+                                        AWB_TOLERANCE_MAX, CAMERA_CONTRACT, DEFAULT_FRAMING,
                                         EXPOSURE_MAX_US,
                                         GAIN_ANALOG_MAX, GAIN_ANALOG_MIN, GAIN_DIGITAL_VALUES, GAIN_MAX_RAW,
+                                        JPEG_QUALITY_MAX, JPEG_QUALITY_MIN,
                                         NOISE_REDUCTION_STRENGTH_MAX, SHARPNESS_MAX, CameraDeck,
                                         check_framing)
 from cfclient.utils.camera_wifi import COUNTRIES, ap_channels, country_channels
@@ -62,6 +63,9 @@ from cfclient.utils.stream_health import COUNTER_PATHS
 
 __author__ = 'Bitcraze AB'
 __all__ = ['FakeCameraEndpoint', 'FakeCrazyflie', 'FakeStorage', 'FakeWifi', 'DEFAULT_ACCESS_POINTS', 'fake_deck']
+
+# The path of the deck in the catalog of the Crazyflie
+ENDPOINT_PATH = 'deck:bcCam'
 
 # The time of one sensor row at the default framing: a line of 1660 clocks at 37 MHz
 ROW_US = 1660 / 37.0
@@ -104,10 +108,15 @@ class FakeCameraEndpoint:
     The Wifi of the deck is in FakeWifi.
     """
 
+    path = ENDPOINT_PATH
+
     def __init__(self, without=(), exposure_rows=False):
         self._without = set(without)
         self._rows = exposure_rows
         self.calls = []
+        # The error of an endpoint whose contracts cannot be read, as while the deck starts up or when it has stopped
+        # answering: the search for the camera contract skips it then
+        self.unreadable = None
         self._state = {
             'camera.color': True,
             'camera.framing': _pack_framing(DEFAULT_FRAMING),
@@ -143,6 +152,7 @@ class FakeCameraEndpoint:
             'camera.sharpness': 128,
             'camera.noise_reduction': True,
             'camera.noise_reduction_strength': 18,
+            'camera.jpeg_quality': 40,
             'camera.gamma': bytes((0, 31, 45, 63, 78, 90, 110, 126, 142, 156, 180, 201, 221, 238, 255)),
             'camera.lens_shading': False,
             'camera.lens_shading_gains': bytes(16),
@@ -186,6 +196,7 @@ class FakeCameraEndpoint:
             'camera.sharpness': ValueType.U16,
             'camera.noise_reduction': ValueType.BOOL,
             'camera.noise_reduction_strength': ValueType.U8,
+            'camera.jpeg_quality': ValueType.U8,
             'camera.gamma': ValueType.BYTES,
             'camera.lens_shading': ValueType.BOOL,
             'camera.lens_shading_gains': ValueType.BYTES,
@@ -194,12 +205,12 @@ class FakeCameraEndpoint:
             self._types['camera.' + path] = ValueType.U32
 
     def contract(self, contract, timeout=None):
-        """The binding of the camera paths, like ApiserviceEndpoint.contract of cflib. A deck without the counters
-        (without has them) is an older firmware, which has no contract either."""
-        if contract != CAMERA_CONTRACT or any('camera.' + path in self._without for path in COUNTER_PATHS):
+        """The binding of the camera paths, like ApiserviceEndpoint.contract of cflib"""
+        if self.unreadable is not None:
+            raise ContractNotFoundError(contract, [(self, self.unreadable)])
+        if contract != CAMERA_CONTRACT:
             raise ContractNotFoundError(contract, [])
-        return SimpleNamespace(get=lambda path, timeout=None: self.get('camera.' + path, timeout),
-                               path=lambda path: 'camera.' + path, endpoint=self)
+        return FakeCameraBinding(self)
 
     def advance_stream(self, encoded, sent=None, **dropped):
         """Count frames like the deck does while it streams: encoded made, sent of them sent (all that are not
@@ -262,6 +273,7 @@ class FakeCameraEndpoint:
             'camera.auto_white_balance_min_brightness': self._limited(AWB_MIN_BRIGHTNESS_MAX),
             'camera.sharpness': self._limited(SHARPNESS_MAX),
             'camera.noise_reduction_strength': self._limited(NOISE_REDUCTION_STRENGTH_MAX),
+            'camera.jpeg_quality': self._limited(JPEG_QUALITY_MAX, JPEG_QUALITY_MIN),
         }.get(path, self._set_plain)
         setter(path, value)
 
@@ -290,10 +302,10 @@ class FakeCameraEndpoint:
     def _set_plain(self, path, value):
         self._state[path] = value
 
-    def _limited(self, high):
+    def _limited(self, high, low=0):
         def setter(path, value):
-            if value > high:
-                raise _error(ApiserviceErrorCode.INVALID_VALUE, '%s max %d' % (path, high))
+            if not low <= value <= high:
+                raise _error(ApiserviceErrorCode.INVALID_VALUE, '%s must be %d to %d' % (path, low, high))
             self._state[path] = value
         return setter
 
@@ -478,13 +490,36 @@ class FakeStorage:
         return failed
 
 
+class FakeCameraBinding:
+    """The camera contract of the fake deck, like a ContractBinding of cflib: the paths are in the namespace"""
+
+    namespace = 'camera'
+
+    def __init__(self, endpoint):
+        self.endpoint = endpoint
+
+    def path(self, path):
+        return '%s.%s' % (self.namespace, path)
+
+    def get_typed(self, path, timeout=None):
+        return self.endpoint.get_typed(self.path(path), timeout)
+
+    def get(self, path, timeout=None):
+        return self.endpoint.get(self.path(path), timeout)
+
+    def set(self, path, value, value_type=None, timeout=None, *, stored=False, secret=False):
+        self.endpoint.set(self.path(path), value, value_type, timeout, stored=stored)
+
+
 class FakeCrazyflie:
     """What a connected Crazyflie is to the client, with the camera of cflib (cf.camera) on a fake endpoint, so that
     the client runs the real cflib code against the fake deck"""
 
     def __init__(self, endpoint):
         self.storage = FakeStorage(endpoint)
-        self.apiservice = SimpleNamespace(endpoint=lambda path, timeout=None: endpoint, storage=self.storage)
+        self.apiservice = SimpleNamespace(endpoint=lambda path, timeout=None: endpoint,
+                                          contract=lambda contract, timeout=None: endpoint.contract(contract, timeout),
+                                          storage=self.storage)
         self.camera = Camera(self)
         self.link_uri = 'usb://0'
 
@@ -671,6 +706,12 @@ class FakeWifi:
         self._state = WifiState.DISCONNECTED
         self._has_address = False
         self._access_point = False
+
+    def set_country(self, code):
+        self.contracts.wifi.set('country', code, ValueType.STRING)
+
+    def country(self):
+        return self.contracts.wifi.get('country')
 
     def state(self):
         return self._state

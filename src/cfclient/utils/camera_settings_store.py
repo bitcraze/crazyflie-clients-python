@@ -54,7 +54,7 @@ from cflib.crazyflie.apiservice import ApiserviceError, UnknownEndpointError
 from cflib.crazyflie.apiservice_storage import (ScriptNotFoundError, StoreFullError, StoreVersionError,
                                                 TargetOfflineError)
 
-from cfclient.utils.camera_deck import (AE_DEFAULTS, DEFAULT_FRAMING, ENDPOINT_PATH, PICTURE_DEFAULTS, SETTINGS,
+from cfclient.utils.camera_deck import (AE_DEFAULTS, DEFAULT_FRAMING, PICTURE_DEFAULTS, SETTINGS,
                                         WIFI_SCRIPT, CameraDeckError, _translate)
 
 __author__ = 'Bitcraze AB'
@@ -74,8 +74,8 @@ GROUPS = (
     ('5_flicker', ('anti_flicker', 'anti_flicker_force_min', 'max_frame_rate')),
     ('6_white', ('auto_white_balance', 'wb_gain_red', 'wb_gain_blue')),
     ('7_white_tuning', ('awb_speed', 'awb_fine_speed', 'awb_tolerance', 'awb_min_brightness', 'awb_max_brightness')),
-    ('8_picture', ('saturation', 'sharpness', 'noise_reduction', 'noise_reduction_strength', 'lens_shading',
-                   'lens_shading_gains', 'color_matrix', 'gamma')),
+    ('8_picture', ('jpeg_quality', 'saturation', 'sharpness', 'noise_reduction', 'noise_reduction_strength',
+                   'lens_shading', 'lens_shading_gains', 'color_matrix', 'gamma')),
 )
 SETTING_NAMES = tuple(name for _, names in GROUPS for name in names)
 
@@ -196,24 +196,25 @@ def _store_call(function, *args):
         raise _translate_store(e)
 
 
-def _is_ours(info):
+def _is_ours(info, target):
     # The Wifi network that is remembered has its own script, which is not for the settings to replace
-    return info.target == ENDPOINT_PATH and info.name.startswith(SCRIPT_PREFIX) and info.name != WIFI_SCRIPT
+    return info.target == target and info.name.startswith(SCRIPT_PREFIX) and info.name != WIFI_SCRIPT
 
 
 def store_status(deck):
     """What the Crazyflie has stored for the deck, a StoreStatus. Works without the deck being up."""
     storage = deck.storage
+    target = deck.endpoint_path
     scripts = _store_call(storage.scripts)
     free = _store_call(storage.free)
-    return StoreStatus([i for i in scripts if _is_ours(i)],
-                       [i for i in scripts if i.target == ENDPOINT_PATH and not _is_ours(i) and i.name != WIFI_SCRIPT],
+    return StoreStatus([i for i in scripts if _is_ours(i, target)],
+                       [i for i in scripts if i.target == target and not _is_ours(i, target) and i.name != WIFI_SCRIPT],
                        free)
 
 
 def _delete(deck, infos):
     for info in infos:
-        _store_call(deck.storage.delete, ENDPOINT_PATH, info.name)
+        _store_call(deck.storage.delete, deck.endpoint_path, info.name)
 
 
 def save_to_store(deck, values):

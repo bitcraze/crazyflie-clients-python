@@ -157,8 +157,8 @@ class TabOverUsbTest(unittest.TestCase):
         self.assertTrue(wait_for(lambda: self.memory.reads == 1))
         self.memory.finish()
         self.assertTrue(wait_for(lambda: tab._radio == (20, 2)))
-        self.assertEqual(tab.signalStrengthLabel.text(), '-46 dBm · Radio overlap')
-        self.assertIn('radio channel 20', tab.signalStrengthLabel.toolTip())
+        self.assertFalse(tab.radioConflictChip.isHidden())
+        self.assertIn('radio channel 20', tab.radioConflictChip.toolTip())
 
     def test_no_warning_when_the_stored_radio_is_apart(self):
         self.memory._values['radio_channel'] = 30
@@ -168,7 +168,7 @@ class TabOverUsbTest(unittest.TestCase):
         self.assertTrue(wait_for(lambda: self.memory.reads == 1))
         self.memory.finish()
         self.assertTrue(wait_for(lambda: self.tab._radio == (30, 2)))
-        self.assertEqual(self.tab.signalStrengthLabel.text(), '-46 dBm')
+        self.assertTrue(self.tab.radioConflictChip.isHidden())
 
 
 if __name__ == '__main__':

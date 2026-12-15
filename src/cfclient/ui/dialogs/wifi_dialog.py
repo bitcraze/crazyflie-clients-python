@@ -126,7 +126,7 @@ MODE_NAMES = ['Infrastructure', 'Access point']
 MODE_LABELS = ['Infrastructure<br>(Recommended)', 'Access point']
 MODE_DESCRIPTIONS = [
     ('The Wifi Camera deck joins an existing Wifi network, such as a router.',
-     'This computer must be on the same network.'),
+     'This computer must be able to reach that network, usually by joining it.'),
     ('The Wifi Camera deck creates its own Wifi network, useful where there is no router.',
      'This computer must join the deck\'s network, and loses its other Wifi connection.'),
 ]
@@ -551,7 +551,6 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
         return ADDRESS_MODES[self._address_selector.current_index()]
 
     def _on_mode_changed(self, mode):
-        # TODO: apply the mode through the camera lib
         logger.info('Wifi mode [%s]', MODE_NAMES[mode])
         description, emphasis = MODE_DESCRIPTIONS[mode]
         self.modeDescriptionLabel.setText('<p>%s</p><p><b>%s</b></p>' % (description, emphasis))
@@ -576,7 +575,6 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
 
     def _on_address_changed(self, index):
         address_mode = ADDRESS_MODES[index]
-        # TODO: apply the network settings through the camera lib
         logger.info('Address mode [%s]', address_mode.name)
         if address_mode != AddressMode.SHARED:
             self._joined_address_mode = address_mode

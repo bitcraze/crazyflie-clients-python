@@ -271,5 +271,27 @@ class ResetTest(unittest.TestCase):
         self.assertEqual(deck.storage.names(), [])
 
 
+class JpegQualityTest(unittest.TestCase):
+    def test_it_is_stored_only_when_it_is_not_the_default(self):
+        deck = fake_deck(FakeCameraEndpoint())
+        self.assertEqual(DEFAULTS['jpeg_quality'], 40)
+        save_to_store(deck, settable(deck))
+        self.assertEqual(deck.storage.names(), [])
+        apply_values(deck, {'jpeg_quality': 70})
+        status = save_to_store(deck, settable(deck))
+        self.assertEqual([info.name for info in status.ours], ['cfc.8_picture'])
+        fresh = FakeCameraEndpoint()
+        deck.storage._endpoint = fresh
+        self.assertEqual(deck.storage.replay(), [])
+        self.assertEqual(fake_deck(fresh).get('jpeg_quality'), 70)
+
+    def test_the_file_takes_1_to_100(self):
+        header = 'type: camera_settings\nversion: 1\nsettings:\n'
+        self.assertEqual(parse_settings(header + '  jpeg_quality: 85\n')[0]['jpeg_quality'], 85)
+        for wrong in (0, 101):
+            with self.assertRaises(SettingsFileError):
+                parse_settings(header + '  jpeg_quality: %d\n' % wrong)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -107,11 +107,12 @@ def radio_ranges(channels):
 
 
 def format_ranges(channels):
-    """Channels as text, ranges with an en dash: [1, 2, 3, 7, 9, 10] becomes "1\u20133, 7 and 9\u201310" """
+    """Channels to choose from as text, ranges with an en dash: [1, 2, 3, 7, 9, 10] becomes "1\u20133, 7 or 9\u201310"
+    """
     parts = ['%d' % first if first == last else '%d\u2013%d' % (first, last) for first, last in radio_ranges(channels)]
     if len(parts) <= 1:
         return ''.join(parts)
-    return ', '.join(parts[:-1]) + ' and ' + parts[-1]
+    return ', '.join(parts[:-1]) + ' or ' + parts[-1]
 
 
 # The speed in a radio address, as in radio://0/80/2M, in the numbering of Configure 2.x

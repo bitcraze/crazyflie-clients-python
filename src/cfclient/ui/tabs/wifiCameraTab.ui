@@ -47,14 +47,62 @@
             </widget>
            </item>
            <item>
-            <widget class="QLabel" name="signalIconLabel">
+            <widget class="QLabel" name="signalBarsLabel">
              <property name="minimumSize"><size><width>16</width><height>16</height></size></property>
              <property name="maximumSize"><size><width>16</width><height>16</height></size></property>
             </widget>
            </item>
            <item>
-            <widget class="QLabel" name="signalStrengthLabel">
-             <property name="text"><string>-- dBm</string></property>
+            <widget class="QWidget" name="videoStatusBox">
+             <property name="sizePolicy"><sizepolicy hsizetype="Fixed" vsizetype="Preferred"><horstretch>0</horstretch><verstretch>0</verstretch></sizepolicy></property>
+             <layout class="QHBoxLayout" name="videoStatusLayout">
+              <property name="spacing"><number>6</number></property>
+              <property name="leftMargin"><number>12</number></property>
+              <property name="topMargin"><number>0</number></property>
+              <property name="rightMargin"><number>0</number></property>
+              <property name="bottomMargin"><number>0</number></property>
+              <item>
+               <widget class="QLabel" name="videoStatusDotLabel">
+                <property name="minimumSize"><size><width>10</width><height>16</height></size></property>
+                <property name="maximumSize"><size><width>10</width><height>16</height></size></property>
+                <property name="alignment"><set>Qt::AlignmentFlag::AlignCenter</set></property>
+               </widget>
+              </item>
+              <item>
+               <widget class="QLabel" name="videoStatusLabel"/>
+              </item>
+             </layout>
+            </widget>
+           </item>
+           <item>
+            <widget class="QFrame" name="radioConflictChip">
+             <property name="sizePolicy"><sizepolicy hsizetype="Fixed" vsizetype="Fixed"><horstretch>0</horstretch><verstretch>0</verstretch></sizepolicy></property>
+             <property name="styleSheet"><string notr="true">QFrame#radioConflictChip { background-color: rgba(232, 163, 23, 40); border: 1px solid rgba(232, 163, 23, 150); border-radius: 4px; }</string></property>
+             <layout class="QHBoxLayout" name="radioConflictLayout">
+              <property name="spacing"><number>5</number></property>
+              <property name="leftMargin"><number>6</number></property>
+              <property name="topMargin"><number>2</number></property>
+              <property name="rightMargin"><number>8</number></property>
+              <property name="bottomMargin"><number>2</number></property>
+              <item>
+               <widget class="QLabel" name="radioConflictIconLabel">
+                <property name="minimumSize"><size><width>14</width><height>14</height></size></property>
+                <property name="maximumSize"><size><width>14</width><height>14</height></size></property>
+               </widget>
+              </item>
+              <item>
+               <widget class="QLabel" name="radioConflictLabel">
+                <property name="text"><string>Radio conflict</string></property>
+               </widget>
+              </item>
+             </layout>
+            </widget>
+           </item>
+           <item>
+            <widget class="QLabel" name="detailsArrowLabel">
+             <property name="minimumSize"><size><width>12</width><height>16</height></size></property>
+             <property name="maximumSize"><size><width>12</width><height>16</height></size></property>
+             <property name="alignment"><set>Qt::AlignmentFlag::AlignCenter</set></property>
             </widget>
            </item>
           </layout>
@@ -103,21 +151,6 @@ QFrame#videoFrame QLabel { color: #d0d0d0; }</string></property>
                <item>
                 <widget class="QLabel" name="wifiDeckLabel">
                  <property name="text"><string>Wifi Connection to Camera Deck</string></property>
-                </widget>
-               </item>
-              </layout>
-             </item>
-             <item>
-              <layout class="QHBoxLayout" name="wifiPcRow">
-               <item>
-                <widget class="QLabel" name="wifiPcIconLabel">
-                 <property name="minimumSize"><size><width>16</width><height>16</height></size></property>
-                 <property name="maximumSize"><size><width>16</width><height>16</height></size></property>
-                </widget>
-               </item>
-               <item>
-                <widget class="QLabel" name="wifiPcLabel">
-                 <property name="text"><string>Wifi Connection on PC</string></property>
                 </widget>
                </item>
               </layout>

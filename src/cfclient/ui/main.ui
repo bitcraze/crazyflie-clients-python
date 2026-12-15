@@ -519,7 +519,7 @@
   </action>
   <action name="menuItemWifiConnect">
    <property name="text">
-    <string>Connect to Wifi Camera</string>
+    <string>Wifi Camera Settings</string>
    </property>
   </action>
   <action name="_menuItem_openconfigfolder">

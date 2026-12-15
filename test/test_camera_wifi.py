@@ -280,10 +280,10 @@ class ChannelAndClientsTest(unittest.TestCase):
 class NoAnswerTest(unittest.TestCase):
     def test_a_deck_that_does_not_answer_is_said_in_words(self):
         from cflib.crazyflie.apiservice import CrazyflieApiserviceError, FirmwareErrno
-        contracts = MagicMock()
-        contracts.wifi.set.side_effect = CrazyflieApiserviceError(FirmwareErrno.ETIMEDOUT, False)
+        wifi = MagicMock()
+        wifi.set_country.side_effect = CrazyflieApiserviceError(FirmwareErrno.ETIMEDOUT, False)
         with self.assertRaises(CameraDeckError) as raised:
-            CameraWifi(MagicMock(), contracts).scan('SE')
+            CameraWifi(wifi, MagicMock()).scan('SE')
         self.assertEqual(raised.exception.kind, 'no_answer')
         self.assertIn('Switch the Crazyflie off and on', raised.exception.message)
 

@@ -53,37 +53,43 @@ COUNTER_PATHS = DeckCounters('frames_encoded', 'frames_sent', 'frames_dropped_li
 
 # How far back the summary looks, in seconds
 WINDOW_SECONDS = 10.0
+# What the status says about the video is over the last seconds only, so that it follows what the video does now. The
+# details, which tell why, are over the whole window.
+RECENT_SECONDS = 3.0
 # Readings closer than this say too little to sum up, in seconds
 MIN_SECONDS = 1.0
 # Less than this share of the frames lost is no problem worth a cause
 CAUSE_FROM = 0.02
 # The share of the frames lost, and the signal in dBm, that are good and medium: worse is bad
-DROP_GOOD = 0.02
-DROP_MEDIUM = 0.10
+# A frame or two lost now and then is not seen, so up to a tenth of them is still smooth. From half of them, more are
+# lost than arrive and the video cannot be trusted.
+DROP_GOOD = 0.10
+DROP_MEDIUM = 0.50
 SIGNAL_GOOD_DBM = -60
 SIGNAL_MEDIUM_DBM = -75
 QUALITIES = ('good', 'medium', 'bad')
 
-# Where frames are lost, with what it is called in the breakdown, what happened and what helps
+# Where frames are lost, with what it is called in the details, what happens and what helps. What happens and what
+# helps are short, as the status can change quickly and they have to be read at a glance.
 CAUSES = {
     'skipped': ('Skipped on the deck',
-                'The camera deck makes frames faster than it can send them.',
-                'Lower the resolution or the frame rate limit.'),
+                'The deck makes frames faster than it can send them.',
+                'Lower the resolution, the JPEG quality or the frame rate limit.'),
     'link_stalled': ('Dropped: Wifi stalled',
-                     'The Wifi of the camera deck stalled and could not send for a second.',
-                     'Move closer to the router or change its Wifi channel, or lower the resolution.'),
+                     'The Wifi of the deck stalls.',
+                     'Move closer to the router, or lower the resolution or the JPEG quality.'),
     'no_memory': ('Dropped: out of memory',
-                  'The camera deck ran out of memory for the frames.',
-                  'Lower the resolution or the frame rate limit.'),
+                  'The deck runs out of memory.',
+                  'Lower the resolution, the JPEG quality or the frame rate limit.'),
     'send_error': ('Dropped: refused by the network',
-                   'The network refused frames from the camera deck.',
+                   'The network refuses the frames.',
                    'Check the network, and start the stream again.'),
     'invalid': ('Dropped: too large',
-                'Frames were larger than 1 MB, the most the camera deck sends.',
-                'Lower the resolution, or crop the picture.'),
+                'Frames are over 1 MB, too large to send.',
+                'Lower the resolution or the JPEG quality, or crop the picture.'),
     'lost': ('Lost on the way',
-             'Frames are lost between the camera deck and this computer.',
-             'A cable from this computer to the router helps, or a smaller picture: lower the resolution.'),
+             'Frames get lost over the Wifi.',
+             'Move closer to the router, or lower the resolution or the JPEG quality.'),
 }
 DECK_CAUSES = ('skipped', 'link_stalled', 'no_memory', 'send_error', 'invalid')
 
@@ -155,11 +161,19 @@ class StreamHealth:
         while len(self._samples) > 2 and time - self._samples[1].time >= self._window:
             self._samples.popleft()
 
-    def summary(self):
-        """What happened over the window, a Summary, None until there are two readings"""
+    def summary(self, seconds=None):
+        """What happened over the window, or over the last seconds of it when seconds is given: a Summary, None until
+        there are readings far enough apart"""
         if len(self._samples) < 2:
             return None
-        first, last = self._samples[0], self._samples[-1]
+        last = self._samples[-1]
+        first = self._samples[0]
+        if seconds is not None:
+            # The newest reading that is at least seconds old, so that the time summed up is not shorter than asked
+            for sample in reversed(self._samples):
+                if last.time - sample.time >= seconds:
+                    first = sample
+                    break
         seconds = last.time - first.time
         if seconds < MIN_SECONDS:
             return None

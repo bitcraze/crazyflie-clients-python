@@ -48,7 +48,7 @@ import ipaddress
 import logging
 from collections import namedtuple
 
-from cfclient.utils.camera_deck import (ENDPOINT_PATH, NO_ANSWER_MESSAGE, WIFI_SCRIPT, CameraDeckError, _translate,
+from cfclient.utils.camera_deck import (NO_ANSWER_MESSAGE, WIFI_SCRIPT, CameraDeckError, _translate,
                                         no_answer)
 
 __author__ = 'Bitcraze AB'
@@ -330,7 +330,7 @@ class CameraWifi:
         """Stage the country on the deck: a scan takes it while the deck is not on a network, a connect applies it.
         Over USB only. Raises CameraDeckError."""
         try:
-            self._contracts.wifi.set('country', country, ValueType.STRING)
+            self._wifi.set_country(country)
         except EndpointError as e:
             if getattr(e, 'code', None) == ApiserviceErrorCode.INVALID_VALUE:
                 raise CameraDeckError('rejected', COUNTRY_REJECTED_MESSAGE % country)
@@ -388,7 +388,7 @@ class CameraWifi:
             state = self._wifi.state()
             wifi = self._contracts.wifi if self._contracts is not None else None
             ssid = self._ssid(wifi)
-            country = self._country(wifi)
+            country = self._country()
             mode = 'access_point' if wifi is not None and wifi.get('mode') == MODE_ACCESS_POINT else 'station'
             reason = ''
             if state == getattr(WifiState, 'FAILED', None) and wifi is not None:
@@ -438,12 +438,10 @@ class CameraWifi:
             logger.debug('Could not read the name of the network', exc_info=True)
             return ''
 
-    def _country(self, wifi):
+    def _country(self):
         """The country the deck is set to, '' when it is not known, as for a firmware without it"""
-        if wifi is None:
-            return ''
         try:
-            return str(wifi.get('country')).strip()
+            return str(self._wifi.country()).strip()
         except Exception:
             logger.debug('Could not read the country of the camera deck', exc_info=True)
             return ''
@@ -472,7 +470,7 @@ class CameraWifi:
         """Delete the remembered network. The deck stays on the network it is on until it is switched off."""
         from cfclient.utils.camera_settings_store import _store_call
         try:
-            _store_call(self._contracts.storage.delete, ENDPOINT_PATH, WIFI_SCRIPT)
+            _store_call(self._contracts.storage.delete, self._contracts.wifi.endpoint.path, WIFI_SCRIPT)
         except Exception as e:
             raise self._error(e, 'The network could not be forgotten')
 
@@ -482,7 +480,7 @@ class CameraWifi:
         from cfclient.utils.camera_settings_store import _store_call
         try:
             wifi = self._contracts.wifi
-            steps = _store_call(self._contracts.storage.read, ENDPOINT_PATH, WIFI_SCRIPT)
+            steps = _store_call(self._contracts.storage.read, wifi.endpoint.path, WIFI_SCRIPT)
             by_path = {step.path: step.value for step in steps}
             ssid = by_path.get(wifi.path('ssid'))
             if ssid is None:

@@ -48,7 +48,8 @@ from cfclient.utils.camera_deck import (AE_DEFAULTS, AE_PERIODS_MAX, AE_PERIODS_
                                         AWB_TOLERANCE_MAX, CROP_HEIGHT_STEP,
                                         CROP_POSITION_STEP, CROP_WIDTH_STEP, DEFAULT_FRAMING, EXPOSURE_MAX_US,
                                         EXPOSURE_MIN_US, GAIN_ANALOG_MAX, GAIN_ANALOG_MIN, GAIN_ANALOG_UNIT,
-                                        GAIN_DIGITAL_VALUES, GAIN_MAX, NOISE_REDUCTION_STRENGTH_MAX,
+                                        GAIN_DIGITAL_VALUES, GAIN_MAX, JPEG_QUALITY_MAX, JPEG_QUALITY_MIN,
+                                        NOISE_REDUCTION_STRENGTH_MAX,
                                         PICTURE_DEFAULTS, SATURATION_MAX, SHARPNESS_MAX, VIEW_HEIGHT,
                                         VIEW_WIDTH, crop_steps, valid_scales)
 from cfclient.utils.crop_selection import crop_to_selection, min_crop, selection_to_crop
@@ -296,6 +297,13 @@ INFO_SATURATION = _info(
     ['Applied after white balance.',
      'Not used in grayscale.'])
 # S33
+INFO_JPEG_QUALITY = _info(
+    'How well each frame is compressed. Higher gives a sharper picture and larger frames.',
+    ['Detail: low values blur fine detail and show blocks.',
+     'WiFi: a frame is lost if any part of it is lost, so larger frames are lost more often on a weak connection. '
+     'Lower it if the video stutters.'],
+    ['Changing it restarts the video for a moment, so it is sent when the slider is let go.',
+     'The deck starts at 40.'])
 INFO_SHARPNESS = _info(
     'Makes edges look crisper by boosting the contrast along them. 0 is no sharpening.',
     ['Detail: higher values help marker and tag detection. Lower values give a softer picture, which '
@@ -685,10 +693,13 @@ class CameraSettingsPanel(QWidget):
         self._controls[name] = control
         return control
 
-    def _slider(self, name, text, low, high, value, to_text, scale=1, info=None, page_step=None, to_value=None):
+    def _slider(self, name, text, low, high, value, to_text, scale=1, info=None, page_step=None, to_value=None,
+                on_release=False):
         """A label with the current value on the right and a slider below.
-        The slider works in integers, the emitted value is divided by scale, or made by to_value."""
+        The slider works in integers, the emitted value is divided by scale, or made by to_value. With on_release a
+        drag sends the value only when the handle is let go, for a setting that is costly to change."""
         slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setTracking(not on_release)
         slider.setRange(low, high)
         slider.setValue(value)
         if page_step is not None:
@@ -710,6 +721,9 @@ class CameraSettingsPanel(QWidget):
             self._emit(name, to_value(v) if to_value else v if scale == 1 else v / scale)
 
         slider.valueChanged.connect(changed)
+        if on_release:
+            # The value shows while the handle is dragged, it is sent once when it is let go
+            slider.sliderMoved.connect(lambda v: value_label.setText(to_text(v)))
         self._controls[name] = slider
         self._scales[name] = scale
         return _wrap(column), slider
@@ -1234,6 +1248,12 @@ class CameraSettingsPanel(QWidget):
     def _add_image_quality(self):
         section = self._accordion.add_section('Image Quality', '')
         layout = section.content_layout
+
+        quality, _ = self._slider('jpeg_quality', 'JPEG quality', JPEG_QUALITY_MIN, JPEG_QUALITY_MAX,
+                                  PICTURE_DEFAULTS['jpeg_quality'], lambda v: '%d' % v, info=INFO_JPEG_QUALITY,
+                                  page_step=10, on_release=True)
+        self._rows['jpeg_quality'] = quality
+        layout.addWidget(quality)
 
         sharpness, slider = self._slider('sharpness', 'Sharpness', 0, SHARPNESS_MAX, PICTURE_DEFAULTS['sharpness'],
                                          lambda v: '%d' % v, info=INFO_SHARPNESS, page_step=64)

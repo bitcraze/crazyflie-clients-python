@@ -74,7 +74,13 @@ STORE_TASKS = ('export', 'import', 'save', 'reset', 'store_status')
 # dialog can make the deck join or leave one
 WIFI_INTERVAL = 2.0
 # The signal of the network the deck has joined, and the stream counters of the deck while the video streams, are read
-# with the rest. The firmware docs suggest reading the signal about once a second.
+# with the rest, and while the video streams more often, so that the status follows what the video does. The firmware
+# docs suggest reading the signal about once a second.
+STREAMING_LINK_INTERVAL = 1.0
+# The deck is found by asking it for its contract, so a deck that is starting up is not found at first. It is asked
+# again this often, in seconds, for this long after the Crazyflie connected.
+FIND_RETRY_INTERVAL = 1.0
+FIND_TIMEOUT = 15.0
 
 
 class CameraDeckController(QObject):
@@ -108,6 +114,8 @@ class CameraDeckController(QObject):
         self._thread = None
         self._stopped = False
         self._next_poll = 0.0
+        # When the settings and the Wifi are read next, which is less often than the link while the video streams
+        self._next_full_poll = 0.0
         self._streaming = False
         # False once the deck has said that its firmware does not count the frames of the stream
         self._counters_available = True
@@ -207,7 +215,7 @@ class CameraDeckController(QObject):
 
     def _handle(self, kind, argument):
         if kind == 'find':
-            self._start(CameraDeck.from_crazyflie(argument), CameraWifi.from_crazyflie(argument))
+            self._start(self._find(argument), CameraWifi.from_crazyflie(argument))
         elif kind == 'attach':
             self._start(*argument)
         elif kind == 'detach':
@@ -220,13 +228,17 @@ class CameraDeckController(QObject):
         elif kind in STORE_TASKS and self._deck is not None:
             self._store_task(kind, argument)
         elif kind == 'poll':
-            self._next_poll = time.monotonic() + min(FRAME_RATE_INTERVAL, WIFI_INTERVAL)
-            if self._deck is not None:
-                for name in POLLED:
-                    current = self._read_or_none(name)
-                    if current is not None:
-                        self.settingApplied.emit(name, current)
-            self._read_wifi()
+            now = time.monotonic()
+            full_interval = min(FRAME_RATE_INTERVAL, WIFI_INTERVAL)
+            self._next_poll = now + (STREAMING_LINK_INTERVAL if self._streaming else full_interval)
+            if now >= self._next_full_poll:
+                self._next_full_poll = now + full_interval
+                if self._deck is not None:
+                    for name in POLLED:
+                        current = self._read_or_none(name)
+                        if current is not None:
+                            self.settingApplied.emit(name, current)
+                self._read_wifi()
             self._read_link()
 
     def _read_link(self):
@@ -275,6 +287,25 @@ class CameraDeckController(QObject):
             self._wifi_status = status
             self.wifiStatusChanged.emit(status)
 
+    def _find(self, cf):
+        """The CameraDeck of a connected Crazyflie, None if it has none. A deck that is there but does not answer yet,
+        as while it starts up, is asked again for a while. Gives up early when there is another task, such as the
+        Crazyflie disconnecting."""
+        deadline = time.monotonic() + FIND_TIMEOUT
+        while True:
+            try:
+                return CameraDeck.from_crazyflie(cf)
+            except CameraDeckError as e:
+                if time.monotonic() >= deadline:
+                    logger.warning('The camera deck did not answer: %s', e.message)
+                    return None
+                logger.debug('The camera deck did not answer yet: %s', e.message)
+            with self._lock:
+                if not self._stopped and not self._tasks:
+                    self._lock.wait(FIND_RETRY_INTERVAL)
+                if self._stopped or self._tasks:
+                    return None
+
     def _start(self, deck, wifi=None):
         self._wifi = wifi
         self._wifi_status = False
@@ -293,7 +324,7 @@ class CameraDeckController(QObject):
         for name, error in errors.items():
             logger.warning('Could not read %s: %s', name, error)
         self._deck = deck
-        self._next_poll = time.monotonic() + FRAME_RATE_INTERVAL
+        self._next_poll = self._next_full_poll = time.monotonic() + FRAME_RATE_INTERVAL
         self.settingsRead.emit(values, unavailable)
         self.availabilityChanged.emit(True)
         self._read_store_status()

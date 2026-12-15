@@ -49,7 +49,8 @@ from cfclient.utils.camera_deck import (AE_PERIODS_MAX, AE_PERIODS_MIN, AE_RANGE
                                         AWB_TOLERANCE_MAX, COLOR_MATRIX_MAX, COLOR_MATRIX_MIN, COLOR_MATRIX_SIZE,
                                         EXPOSURE_MAX_US, EXPOSURE_MIN_US, FRAME_RATE_MIN, GAIN_ANALOG_MAX,
                                         GAIN_ANALOG_MIN, GAIN_ANALOG_UNIT, GAIN_DIGITAL_VALUES, GAIN_MAX, GAMMA_INPUTS,
-                                        GAMMA_MAX, LENS_SHADING_GAIN_MAX, LENS_SHADING_QUADRANTS,
+                                        GAMMA_MAX, JPEG_QUALITY_MAX, JPEG_QUALITY_MIN, LENS_SHADING_GAIN_MAX,
+                                        LENS_SHADING_QUADRANTS,
                                         NOISE_REDUCTION_STRENGTH_MAX, SATURATION_MAX, SHARPNESS_MAX, CameraFraming,
                                         Factor, LensShadingGains, Rect, check_framing)
 from cfclient.utils.camera_settings_store import SETTING_NAMES
@@ -190,6 +191,7 @@ _CHECKS = {
     'awb_max_brightness': _integer(0, AWB_MAX_BRIGHTNESS_MAX),
     'color_matrix': _color_matrix,
     'saturation': lambda raw: float(_number(raw, 0, SATURATION_MAX)),
+    'jpeg_quality': _integer(JPEG_QUALITY_MIN, JPEG_QUALITY_MAX),
     'sharpness': _integer(0, SHARPNESS_MAX),
     'noise_reduction': _bool,
     'noise_reduction_strength': _integer(0, NOISE_REDUCTION_STRENGTH_MAX),

@@ -44,7 +44,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "appdirs", specifier = "~=1.4.0" },
-    { name = "cflib", git = "https://github.com/bitcraze/crazyflie-lib-python?rev=b1abcd1d77aa57781bde60498d2ae83f86665a5b" },
+    { name = "cflib", git = "https://github.com/bitcraze/crazyflie-lib-python?rev=ad51426f8533ba3660457a0379669bd13ade65dd" },
     { name = "numpy", specifier = ">=2.2,<2.5" },
     { name = "pre-commit", marker = "extra == 'dev'" },
     { name = "pyopengl", specifier = "~=3.1.7" },
@@ -154,8 +154,8 @@ wheels = [
 
 [[package]]
 name = "cflib"
-version = "0.1.34.post1.dev34+gb1abcd1d7"
-source = { git = "https://github.com/bitcraze/crazyflie-lib-python?rev=b1abcd1d77aa57781bde60498d2ae83f86665a5b#b1abcd1d77aa57781bde60498d2ae83f86665a5b" }
+version = "0.1.34.post1.dev39+gad51426f8"
+source = { git = "https://github.com/bitcraze/crazyflie-lib-python?rev=ad51426f8533ba3660457a0379669bd13ade65dd#ad51426f8533ba3660457a0379669bd13ade65dd" }
 dependencies = [
     { name = "libusb-package" },
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },

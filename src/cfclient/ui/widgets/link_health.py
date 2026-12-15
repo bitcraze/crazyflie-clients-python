@@ -27,31 +27,56 @@
 
 
 """
-The link indicator of the Wifi camera tab: the signal of the network the camera deck has joined and, while the video
-streams, how many of its frames get through. Clicking it opens a breakdown of where the frames are lost, see
-stream_health.py.
+The status of the Wifi camera tab, at the right of its toolbar, and the details that open on a click. It answers what
+the user wants to know, in words: whether the video can be had and what to do if not, how smooth the video is while it
+streams and why it is not, and whether the Wifi may disturb the radio link to the Crazyflie. The numbers come last, in
+the details. Here is what it says; the tab shows it. How the frames get through is summed up in stream_health.py.
 """
 
-from html import escape
-
-from PyQt6.QtCore import QPoint, Qt
-from PyQt6.QtWidgets import QFrame, QLabel, QVBoxLayout
-
 import os
+from collections import namedtuple
+from html import escape as _escape
+
+from PyQt6.QtCore import QPoint, QRectF, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QPainter, QPixmap
+from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 
 import cfclient
-from cfclient.utils.stream_health import CAUSES, DECK_CAUSES, signal_quality
+from cfclient.utils.stream_health import CAUSES, DECK_CAUSES, drop_quality, signal_quality
 
 __author__ = 'Bitcraze AB'
-__all__ = ['indicator_text', 'breakdown_html', 'LinkHealthPopup', 'percent']
+__all__ = ['ConnectionStatus', 'VideoStatus', 'devices_text', 'network_advice', 'warning_html', 'video_status',
+           'signal_bars', 'signal_word', 'bars_pixmap', 'dot_pixmap', 'details_html', 'LinkHealthPopup', 'percent']
 
-NOT_STREAMING_TEXT = 'Start the stream to see how many frames get through.'
-MEASURING_TEXT = 'Measuring, this takes a few seconds...'
-NO_COUNTERS_TEXT = 'This camera deck firmware does not tell what happens to the frames on the deck.'
+COLOR_GOOD = '#5CC059'
+COLOR_MEDIUM = '#E8A317'
+COLOR_BAD = '#F01111'
+COLOR_NEUTRAL = '#9A9A9A'
+LEVEL_COLORS = {'good': COLOR_GOOD, 'medium': COLOR_MEDIUM, 'bad': COLOR_BAD, 'neutral': COLOR_NEUTRAL}
+
+# The kinds of connection status, by the icon they get: 'info' is a step not taken yet, 'warn' something to do,
+# 'ok' ready. kind is one of them, text what the status says, the network or the step.
+ConnectionStatus = namedtuple('ConnectionStatus', 'kind text')
+# How the video does, while it streams: level is a key of LEVEL_COLORS, text what it says
+VideoStatus = namedtuple('VideoStatus', 'level text')
+
 WARNING_ICON = os.path.join(cfclient.module_path, 'ui', 'icons', 'exclamation-triangle-fill.svg')
-NO_CLIENTS_TEXT = 'Join this computer to it in the Wifi settings of the operating system to see the video.'
+MEASURING_TEXT = 'This takes a few seconds.'
+PRESS_STREAM_TEXT = 'Press Stream to start the video.'
+NO_COUNTERS_TEXT = 'This camera deck firmware does not tell what happens to the frames on the deck.'
+RADIO_CONFLICT_TITLE = 'Radio conflict'
+RADIO_CONFLICT_RISK = 'The Crazyflie can lose its connection while it flies.'
+# The signal, in dBm, from which the bars are filled: four from the first, one below the last
+BARS_FROM_DBM = (-55, -65, -75)
+SIGNAL_WORDS = {'good': 'Good', 'medium': 'Fair', 'bad': 'Weak'}
+VIDEO_WORDS = {'good': 'Smooth', 'medium': 'Some stutter', 'bad': 'Poor'}
 POPUP_MARGIN = 10
 POPUP_WIDTH = 340
+
+
+def escape(text):
+    """Text for the rich text of the details: quotes can stay as they are"""
+    return _escape(text, quote=False)
 
 
 def percent(share):
@@ -63,90 +88,222 @@ def percent(share):
     return '%d%%' % round(share * 100)
 
 
-def clients_text(clients):
+def devices_text(clients):
     """How many devices have joined the deck's own network"""
     if not clients:
-        return 'No device joined'
-    return '1 device joined' if clients == 1 else '%d devices joined' % clients
+        return 'no devices'
+    return '1 device' if clients == 1 else '%d devices' % clients
 
 
-def indicator_text(dbm, summary, clients=None):
-    """The text next to the icon: the signal (or for the deck's own network the devices that joined it), and the
-    frames lost while the video streams"""
-    parts = []
-    if dbm is not None:
-        parts.append('%d dBm' % dbm)
-    elif clients is not None:
-        parts.append(clients_text(clients))
-    if summary is not None and summary.dropped is not None:
-        parts.append('%s dropped' % percent(summary.dropped))
-    return ' · '.join(parts) or '-- dBm'
-
-
-def _network_text(dbm, own_network, channel, clients):
-    """The last line of the breakdown: the signal and the channel, or for the deck's own network the devices that
-    joined it"""
-    on_channel = ', channel %d' % channel if channel else ''
+def network_advice(network, own_network):
+    """What to check when this computer does not seem to be on the network of the camera deck. It is advice, not a
+    rule: a router can connect two networks, as two names of one office network can be, and then the video comes
+    anyway. The deck's own network has no router, so there it is said plainly."""
+    name = '"%s"' % network if network else 'the network of the camera deck'
     if own_network:
-        joined = clients_text(clients).lower() if clients is not None else 'devices joined not known'
-        text = 'Network of the camera deck%s: %s.' % (on_channel, joined)
-        if clients == 0:
-            text += ' ' + NO_CLIENTS_TEXT
-        return text
+        return 'Join %s on this computer to get the video.' % name
+    return ('This computer seems to be on another network than the camera deck. The video comes if the router '
+            'connects the two. If it does not come, join %s on this computer.' % name)
+
+
+def signal_bars(dbm):
+    """How many of the four bars a signal fills, None when it is not known"""
     if dbm is None:
-        return 'Signal: not known%s' % on_channel
-    return 'Signal: %d dBm (%s)%s' % (dbm, signal_quality(dbm), on_channel)
+        return None
+    return 4 - sum(dbm < limit for limit in BARS_FROM_DBM)
 
 
-def _row(name, value, note=''):
-    note = '&nbsp;&nbsp;<span style="color: gray">%s</span>' % escape(note) if note else ''
-    return '<tr><td>%s</td><td align="right">&nbsp;&nbsp;&nbsp;%s</td><td>%s</td></tr>' % (escape(name), value, note)
+def signal_word(dbm):
+    """Good, Fair or Weak, None when the signal is not known"""
+    quality = signal_quality(dbm)
+    return SIGNAL_WORDS[quality] if quality is not None else None
 
 
-def breakdown_html(summary, dbm, streaming, own_network=False, channel=None, clients=None, radio_overlap=None):
-    """Where the frames went over the last seconds, the signal, and what helps, as rich text. radio_overlap is
-    (headline, advice) when the Wifi may disturb the radio link to the Crazyflie, which comes first."""
+def video_status(stalled, summary, fps):
+    """What the video part of the status says while the video streams: how smooth the video is over the last seconds
+    and the frames per second that arrive. Neutral until there is enough to tell."""
+    if stalled:
+        return VideoStatus('bad', 'Video stalled')
+    fps_text = '%d fps' % round(fps or 0)
+    quality = drop_quality(summary.dropped) if summary is not None else None
+    if quality is None:
+        return VideoStatus('neutral', 'Streaming \u00b7 %s' % fps_text)
+    return VideoStatus(quality, '%s \u00b7 %s' % (VIDEO_WORDS[quality], fps_text))
+
+
+def _transparent_pixmap(width, height):
+    pixmap = QPixmap(width, height)
+    pixmap.fill(QColor(0, 0, 0, 0))
+    return pixmap
+
+
+def bars_pixmap(filled, color, size=16):
+    """Four bars that rise to the right, the filled ones in color and the rest faint"""
+    pixmap = _transparent_pixmap(size, size)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    step = size / 4.2
+    for i in range(4):
+        height = size * (0.25 + 0.22 * i)
+        fill = QColor(color)
+        if i >= filled:
+            fill.setAlphaF(0.3)
+        painter.setBrush(fill)
+        painter.drawRoundedRect(QRectF(1 + i * step, size - 1 - height, step * 0.72, height), 0.8, 0.8)
+    painter.end()
+    return pixmap
+
+
+def dot_pixmap(color, size=10):
+    """A round dot, which tells how the video does by its color"""
+    pixmap = _transparent_pixmap(size, size)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(color))
+    painter.drawEllipse(QRectF(0.5, 0.5, size - 1, size - 1))
+    painter.end()
+    return pixmap
+
+
+def _dot(level):
+    return '<span style="color: %s">\u25cf</span> ' % LEVEL_COLORS[level]
+
+
+def _row(name, value):
+    return '<tr><td>%s</td><td>&nbsp;&nbsp;&nbsp;</td><td><b>%s</b></td></tr>' % (escape(name), escape(str(value)))
+
+
+def warning_html(text):
+    """Text with the warning triangle before it, as rich text, for advice that should not be missed"""
+    return ('<table cellspacing="0" cellpadding="0"><tr><td valign="top"><img src="%s" width="16" height="16"></td>'
+            '<td>&nbsp;&nbsp;</td><td>%s</td></tr></table>' % (WARNING_ICON, escape(text)))
+
+
+def _conflict_html(radio_overlap):
+    headline, advice = radio_overlap
+    return ('<table cellspacing="0" cellpadding="0"><tr><td valign="top"><img src="%s" width="16" height="16"></td>'
+            '<td>&nbsp;&nbsp;</td><td><b>%s</b></td></tr></table><p><b>%s %s</b> %s</p>' % (
+                WARNING_ICON, RADIO_CONFLICT_TITLE, escape(headline), RADIO_CONFLICT_RISK, escape(advice)))
+
+
+def _video_html(stalled, summary):
+    """The headline of the details while the video streams, and why it is not smooth and what helps"""
+    if stalled:
+        text = 'No video has come from the camera deck for a few seconds.'
+        if summary is not None and summary.cause is not None:
+            text += ' ' + CAUSES[summary.cause][1]
+        return '<p><b>%sVideo stalled</b></p><p>%s</p>' % (_dot('bad'), escape(text))
+    quality = drop_quality(summary.dropped) if summary is not None else None
+    if quality is None:
+        return '<p><b>%sMeasuring the video...</b></p><p>%s</p>' % (_dot('neutral'), MEASURING_TEXT)
+    if quality == 'good':
+        text = ('All the frames the camera deck makes arrive.' if not summary.dropped else
+                'Almost all the frames arrive.')
+        return '<p><b>%sSmooth video</b></p><p>%s</p>' % (_dot('good'), text)
+    # The headline is the state alone, as the status says it: the numbers are in the details, over one window
+    html = '<p><b>%s%s</b></p>' % (_dot(quality), 'Some stutter' if quality == 'medium' else 'Poor video')
+    if summary.cause is not None:
+        _, what, helps = CAUSES[summary.cause]
+        # What happens stands out, what helps follows it
+        html += '<p><b>%s</b> %s</p>' % (escape(what), escape(helps))
+    return html
+
+
+def _connection_html(connection, network, own_network, dbm, clients, pc_on_network):
+    """The headline of the details while the video does not stream: the connection, and what to do next"""
+    kind, text = connection
+    if kind == 'ok':
+        if own_network:
+            headline = 'Camera deck network "%s"' % network if network else 'Camera deck network'
+            # Nobody joined is nobody to see the video, this computer included
+            if not pc_on_network or clients == 0:
+                return '<p><b>%s</b></p>%s' % (escape(headline), warning_html(network_advice(network, True)))
+            more = PRESS_STREAM_TEXT
+        else:
+            headline = 'Connected to "%s"' % network if network else 'Connected'
+            quality = signal_quality(dbm)
+            more = {'good': 'The signal is good. ', 'medium': 'The signal is fair. ',
+                    'bad': 'The signal is weak, so the video may stutter. Move the Crazyflie closer to the router, '
+                           'or the router closer to it. '}.get(quality, '')
+            if not pc_on_network:
+                # The advice stands apart, with the warning triangle, from what to do
+                signal = '<p>%s</p>' % escape(more.strip()) if more else ''
+                return '<p><b>%s</b></p>%s%s<p>%s</p>' % (escape(headline), signal,
+                                                          warning_html(network_advice(network, False)),
+                                                          PRESS_STREAM_TEXT)
+            more += PRESS_STREAM_TEXT
+        return '<p><b>%s</b></p><p>%s</p>' % (escape(headline), escape(more))
+    html = '<p><b>%s</b></p>' % escape(text)
+    if kind == 'warn':
+        html += '<p>Check the network name and the password in Wifi Camera Settings.</p>'
+    return html
+
+
+_SAME = object()
+
+
+def details_html(connection, streaming, stalled=False, summary=None, network=None, dbm=None, own_network=False,
+                 channel=None, clients=None, address=None, radio_overlap=None, recent=_SAME, pc_on_network=True):
+    """The details that open from the status, as rich text: a radio conflict first, as it is about the Crazyflie, then
+    the headline that says the same as the status with why and what helps, then the numbers.
+
+    connection is the ConnectionStatus, summary the Summary of the stream (None until there is one), network the
+    name of the network of the deck, dbm the signal of the network it joined, own_network whether it is the deck's
+    own, clients the devices that joined it, address the deck's address and radio_overlap (headline, advice) when the
+    Wifi may disturb the radio link. recent is the Summary of the last seconds, which the status says how the video
+    does from, and so the headline too: the same as summary when not given. pc_on_network is whether this computer
+    seems to be on the network of the deck, which only gives advice."""
     parts = []
     if radio_overlap is not None:
-        parts.append('<table cellspacing="0" cellpadding="0"><tr><td valign="top"><img src="%s" width="16" '
-                     'height="16"></td><td>&nbsp;&nbsp;</td><td><b>%s</b> %s</td></tr></table><hr>' % (
-                         WARNING_ICON, escape(radio_overlap[0]), escape(radio_overlap[1])))
-    if not streaming:
-        parts.append('<p>%s</p>' % NOT_STREAMING_TEXT)
-    elif summary is None:
-        parts.append('<p>%s</p>' % MEASURING_TEXT)
-    else:
-        parts.append('<p><b>Video, last %d s</b></p>' % round(summary.seconds))
-        rows = []
+        parts.append(_conflict_html(radio_overlap))
+    if streaming:
+        parts.append(_video_html(stalled, summary if recent is _SAME else recent))
+    elif connection.kind != 'info' or radio_overlap is None:
+        parts.append(_connection_html(connection, network, own_network, dbm, clients, pc_on_network))
+    if radio_overlap is not None and len(parts) > 1:
+        parts.insert(1, '<hr>')
+
+    rows = []
+    if dbm is not None and not own_network:
+        rows.append(_row('Signal', '%s (%d dBm)' % (signal_word(dbm), dbm)))
+    if channel:
+        rows.append(_row('Wifi channel', channel))
+    if own_network and clients is not None:
+        rows.append(_row('Devices joined', clients))
+    if streaming and summary is not None:
         if summary.encoded is not None:
-            rows.append(_row('Made by the camera deck', summary.encoded))
+            made_fps = summary.encoded / summary.seconds
+            rows.append(_row('Made by the deck', '%d (%.0f fps)' % (summary.encoded, made_fps)))
             for key in DECK_CAUSES:
                 count = getattr(summary, key)
-                # The skipped ones are always shown, the reasons to drop a frame only when they happened
+                # The skipped ones are always there, the reasons to drop a frame only when they happened
                 if count or key == 'skipped':
                     rows.append(_row(CAUSES[key][0], count))
-        packets = ''
+        rows.append(_row(CAUSES['lost'][0], summary.lost))
+        rows.append(_row('Shown', '%d (%.1f fps)' % (summary.shown, summary.fps)))
+        # Frames and packets are not the same: a frame is lost when one of its packets is, so this gets a row of its
+        # own, and only when packets are missing
         if summary.packet_loss:
-            packets = '%s of the packets' % percent(summary.packet_loss)
-        rows.append(_row(CAUSES['lost'][0], summary.lost, packets))
-        rows.append(_row('Shown', summary.shown, '%.1f fps' % summary.fps))
-        parts.append('<table cellspacing="0" cellpadding="1">%s</table>' % ''.join(rows))
-        if summary.encoded is None:
-            parts.append('<p style="color: gray">%s</p>' % NO_COUNTERS_TEXT)
-        if summary.cause is not None:
-            _, what, helps = CAUSES[summary.cause]
-            if summary.cause == 'lost' and summary.packet_loss and summary.packets_per_frame:
-                what += ' %s of the packets do not arrive, and a frame needs all of its %d packets.' % (
-                    percent(summary.packet_loss), summary.packets_per_frame)
-            parts.append('<p><b>%s</b> %s</p>' % (escape(what), escape(helps)))
-    parts.append('<p>%s</p>' % escape(_network_text(dbm, own_network, channel, clients)))
+            rows.append(_row('Packets missing', percent(summary.packet_loss)))
+    elif address and not streaming:
+        rows.append(_row('Camera deck address', address))
+    if rows:
+        title = 'Details, last %d s' % round(summary.seconds) if streaming and summary is not None else 'Details'
+        parts.append('<hr><p><b>%s</b></p><table cellspacing="0" cellpadding="1">%s</table>' % (title, ''.join(rows)))
+        if streaming and summary is not None and summary.encoded is None:
+            parts.append('<p>%s</p>' % NO_COUNTERS_TEXT)
     return ''.join(parts)
 
 
 class LinkHealthPopup(QFrame):
-    """The breakdown, below the indicator, until a click elsewhere"""
+    """The details, below the status, until a click elsewhere. A button at the bottom opens the Wifi settings of the
+    camera deck, where much of what the details tell is changed; it closes the details."""
 
-    def __init__(self, parent=None):
+    settingsRequested = pyqtSignal()
+
+    def __init__(self, parent=None, settings_text='Wifi Settings'):
         super().__init__(parent, Qt.WindowType.Popup)
         self.setFrameShape(QFrame.Shape.StyledPanel)
         layout = QVBoxLayout(self)
@@ -156,6 +313,22 @@ class LinkHealthPopup(QFrame):
         self.label.setWordWrap(True)
         self.label.setFixedWidth(POPUP_WIDTH)
         layout.addWidget(self.label)
+        layout.addSpacing(POPUP_MARGIN)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        self.settingsButton = QPushButton(settings_text)
+        self.settingsButton.clicked.connect(self._settings_clicked)
+        buttons.addWidget(self.settingsButton)
+        layout.addLayout(buttons)
+
+    def set_settings_available(self, available):
+        """The Wifi settings can only be opened when there is a Crazyflie to set them up through"""
+        self.settingsButton.setVisible(available)
+        self.adjustSize()
+
+    def _settings_clicked(self):
+        self.close()
+        self.settingsRequested.emit()
 
     def set_html(self, html):
         self.label.setText(html)
