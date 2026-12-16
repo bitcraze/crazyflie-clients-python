@@ -44,8 +44,9 @@ The rules are the ones of the camera deck firmware (src/camera/camera_api.c, cam
 import logging
 from collections import namedtuple
 
-from cflib.crazyflie.apiservice import (ApiserviceBusyError, ApiserviceDisconnectedError, ApiserviceError,
-                                        ApiserviceErrorCode, ApiserviceTimeoutError, CrazyflieApiserviceError,
+from cflib.crazyflie.apiservice import (AmbiguousContractError, ApiserviceBusyError, ApiserviceDisconnectedError,
+                                        ApiserviceError, ApiserviceErrorCode, ApiserviceTimeoutError,
+                                        ContractNotFoundError, CrazyflieApiserviceError,
                                         EndpointError, FirmwareErrno,
                                         EndpointNotReadyError, TrustedLinkRequiredError, UnexpectedResponseError,
                                         UnknownEndpointError)
@@ -57,7 +58,8 @@ from cflib.crazyflie.camera import (CAMERA_CONTRACT, GAMMA_INPUTS, CameraFraming
 from cfclient.utils.stream_health import COUNTER_PATHS, DeckCounters
 
 __author__ = 'Bitcraze AB'
-__all__ = ['CAMERA_CONTRACT', 'CameraDeck', 'CameraDeckError', 'CameraFraming', 'DEFAULT_FRAMING', 'check_framing',
+__all__ = ['CAMERA_CONTRACT', 'CAMERA_CONTRACT_0_2', 'binning_excludes_rows',
+           'CameraDeck', 'CameraDeckError', 'CameraFraming', 'DEFAULT_FRAMING', 'check_framing',
            'crop_steps', 'output_size', 'WIFI_SCRIPT', 'GAMMA_INPUTS', 'LensShadingGains', 'Rgb', 'valid_scales',
            'SETTINGS', 'FRAME_RATE_MIN', 'FRAME_RATE_NO_LIMIT']
 
@@ -87,10 +89,10 @@ MAX_SCALE = 4
 # TODO(hardware test): the smallest output size that works is not known, this is what the sensor's scaler can do
 MIN_OUTPUT_SIZE = (56, 42)
 
-# The exposure is in microseconds, the deck rounds it to a whole number of sensor rows. 800 ms is the longest the
-# deck accepts, the shortest is a guess.
+# The exposure is in microseconds, 0 to 800 ms as the contract has it. The deck rounds it to a whole number of sensor
+# rows and makes it at least one row, so the shortest is one row, which depends on the framing.
 EXPOSURE_MAX_US = 800000
-EXPOSURE_MIN_US = 100
+EXPOSURE_MIN_US = 0
 
 # The ceiling on the frame rate, in frames per second. The deck runs slower when the framing cannot go that fast or
 # the exposure is longer than a frame, and a high value means no ceiling: 65535 is what it starts with.
@@ -98,9 +100,6 @@ FRAME_RATE_MIN = 2
 FRAME_RATE_NO_LIMIT = 65535
 # From here on a ceiling that the deck reports is shown as no limit
 FRAME_RATE_NO_LIMIT_FROM = 1000
-
-# The mains frequencies that anti-flicker can work for
-MAINS_FREQUENCIES = (50, 60)
 
 # White balance gains are 0x100 for 1.0 times, up to 0x3FF
 GAIN_UNIT = 256
@@ -186,15 +185,25 @@ def output_size(framing):
             height // (framing.skip[1] * framing.binning[1] * framing.scale[1]))
 
 
-def check_framing(framing):
-    """The reason the deck would not accept the framing, None if it would. The same rules as the firmware."""
+def binning_excludes_rows(version):
+    """Whether binning refuses skipping of rows too, and not only of columns, on a deck with this version of the
+    camera contract (firmware faf07c5 and later, contract 0.2)"""
+    return tuple(version) >= (0, 2)
+
+
+def check_framing(framing, version=(0, 1)):
+    """The reason the deck would not accept the framing, None if it would. The same rules as the firmware, of the
+    version of the camera contract that the deck has."""
     x, y, width, height = framing.crop
     skip, binning, scale = framing.skip, framing.binning, framing.scale
     if not all(1 <= f <= MAX_SKIP for f in skip):
         return 'skip %dx%d: each must be 1 to %d' % (skip[0], skip[1], MAX_SKIP)
     if not 1 <= binning[0] <= 2 or binning[1] != 1:
         return 'binning %dx%d: x must be 1 or 2, y must be 1' % binning
-    if binning[0] == 2 and skip[0] != 1:
+    if binning_excludes_rows(version):
+        if binning[0] == 2 and (skip[0] != 1 or skip[1] != 1):
+            return 'binning x 2 needs skip x and y 1'
+    elif binning[0] == 2 and skip[0] != 1:
         return 'binning x 2 needs skip x 1'
     if not all(1 <= f <= MAX_SCALE for f in scale):
         return 'scale %dx%d: each must be 1 to %d' % (scale[0], scale[1], MAX_SCALE)
@@ -410,6 +419,33 @@ def _translate(error):
     return CameraDeckError('error', str(error))
 
 
+# TODO(lib): cflib ad51426 looks for bcCam.camera@0.1 only, and a 0.x contract matches its own minor version only, so
+# it does not find a deck with firmware faf07c5 or later, which has 0.2 (binning refuses skipping of rows as well).
+# Until cflib looks for 0.2 itself, the client looks for it when 0.1 is not there, and makes cf.camera use it. Remove
+# this, and CAMERA_CONTRACT_0_2, when the cflib pin is bumped.
+CAMERA_CONTRACT_0_2 = 'bcCam.camera@0.2'
+
+
+def _find_binding(cf, camera):
+    """The binding of the camera contract of the deck, 0.1 or 0.2. Raises CameraNotFoundError like cf.camera does."""
+    vars(camera).pop('binding', None)       # a 0.2 lookup left from an earlier connection
+    try:
+        return camera.binding()
+    except CameraNotFoundError as e:
+        if _skipped(e):
+            raise
+
+    def binding(timeout=None):
+        try:
+            return cf.apiservice.contract(CAMERA_CONTRACT_0_2, timeout)
+        except (ContractNotFoundError, AmbiguousContractError) as e:
+            raise CameraNotFoundError(str(e)) from e
+
+    found = binding()
+    camera.binding = binding        # cf.camera finds every setting through binding()
+    return found
+
+
 class CameraDeck:
     """The settings of a camera deck, as the UI has them, given the Camera of cflib (cf.camera).
 
@@ -417,10 +453,11 @@ class CameraDeck:
     UI has to call them from a thread of its own.
     """
 
-    def __init__(self, camera, storage=None, endpoint_path=None):
+    def __init__(self, camera, storage=None, endpoint_path=None, contract_version=(0, 1)):
         self._camera = camera
         self._storage = storage
         self._endpoint_path = endpoint_path
+        self._contract_version = tuple(contract_version)
 
     @classmethod
     def from_crazyflie(cls, cf):
@@ -432,7 +469,7 @@ class CameraDeck:
         if camera is None:
             return None
         try:
-            binding = camera.binding()
+            binding = _find_binding(cf, camera)
         except CameraNotFoundError as e:
             if _skipped(e):
                 raise _translate(e)
@@ -440,11 +477,16 @@ class CameraDeck:
         except ApiserviceError as e:
             logger.warning('Could not look for the camera deck: %s', e)
             return None
-        return cls(camera, cf.apiservice.storage, binding.endpoint.path)
+        return cls(camera, cf.apiservice.storage, binding.endpoint.path, binding.version)
 
     @property
     def camera(self):
         return self._camera
+
+    @property
+    def contract_version(self):
+        """(major, minor) of the camera contract of the deck, which some rules follow"""
+        return self._contract_version
 
     @property
     def endpoint_path(self):
@@ -542,7 +584,7 @@ class CameraDeck:
             raise CameraDeckError('rejected', 'exposure must be %d us to %d ms' % (
                 EXPOSURE_MIN_US, EXPOSURE_MAX_US // 1000))
         if name == 'framing':
-            reason = check_framing(value)
+            reason = check_framing(value, self._contract_version)
             if reason:
                 raise CameraDeckError('rejected', reason)
         if name == 'gain_digital' and value not in GAIN_DIGITAL_VALUES:

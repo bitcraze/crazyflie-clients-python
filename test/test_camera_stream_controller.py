@@ -15,8 +15,11 @@ from PyQt6.QtWidgets import QApplication  # noqa: E402
 from cfclient.ui import camera_stream_controller as module  # noqa: E402
 
 
+# Kept for the whole module: an application that is not referenced is deleted at once, and its event loop with it
+app = QApplication.instance() or QApplication([])
+
+
 def run(host, seconds=0.5, **patches):
-    QApplication.instance() or QApplication([])
     controller = module.CameraStreamController()
     states, started = [], []
     controller.stateChanged.connect(lambda state, message: states.append((state, message)))

@@ -309,6 +309,7 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
     _scan_finished_signal = pyqtSignal(object, str)
     _join_finished_signal = pyqtSignal(object, str)
     _leave_finished_signal = pyqtSignal(object, str)
+    _forget_finished_signal = pyqtSignal(str)
     _status_read_signal = pyqtSignal(object, str)
     # What is remembered, and which read it is the answer to
     _remembered_read_signal = pyqtSignal(object, int)
@@ -415,6 +416,7 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
         self._scan_finished_signal.connect(self._on_scan_finished)
         self._join_finished_signal.connect(self._on_join_finished)
         self._leave_finished_signal.connect(self._on_leave_finished)
+        self._forget_finished_signal.connect(self._on_forget_finished)
         self._status_read_signal.connect(self._on_status_read)
         self._remembered_read_signal.connect(self._on_remembered_read)
         self.set_link(self._current_link_uri())
@@ -745,10 +747,6 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
 
     def _on_leave_finished(self, status, error):
         self.disconnectButton.setEnabled(True)
-        self.forgetButton.setEnabled(True)
-        if error == 'FORGOT':
-            self._set_hint(FORGOT_HINT)
-            return
         if error:
             self._set_hint('Could not disconnect: %s' % error)
             return
@@ -845,12 +843,16 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
                 raise CameraDeckError('unavailable', 'No camera deck with Wifi found on this Crazyflie')
             wifi.forget()
             self._remembered_read_signal.emit(wifi.remembered(), read)
-            self._leave_finished_signal.emit(None, 'FORGOT')
+            self._forget_finished_signal.emit('')
         except CameraDeckError as e:
-            self._leave_finished_signal.emit(None, e.message)
+            self._forget_finished_signal.emit(e.message)
         except Exception:
             logger.exception('Forgetting the network failed')
-            self._leave_finished_signal.emit(None, 'The network could not be forgotten.')
+            self._forget_finished_signal.emit('The network could not be forgotten.')
+
+    def _on_forget_finished(self, error):
+        self.forgetButton.setEnabled(True)
+        self._set_hint('Could not forget the network: %s' % error if error else FORGOT_HINT)
 
     def _update_busy(self):
         """The buttons that start something are off while something is going on"""

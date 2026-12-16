@@ -49,7 +49,7 @@ import cfclient
 from cflib.crazyflie.log import LogConfig
 
 from cfclient.utils import radio_wifi_channels as channels
-from cfclient.utils.camera_deck import output_size
+from cfclient.utils.camera_deck import binning_excludes_rows, output_size
 from cfclient.utils.stream_health import CAUSES, RECENT_SECONDS, StreamHealth, signal_quality
 from cfclient.utils.config import Config
 from cfclient.utils.input import JoystickReader
@@ -390,11 +390,6 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
         self._setup_video_stream()
         self.set_stream_size(*DEFAULT_STREAM_SIZE)
         self._setup_camera_settings()
-
-        # DEV-MODE-START: remove this block and WifiCameraDevMode.py before committing!
-        from cfclient.ui.tabs.WifiCameraDevMode import maybe_show_dev_panel
-        maybe_show_dev_panel(self)
-        # DEV-MODE-END
 
     def _setup_video_stream(self):
         # The picture is shown over the placeholder, and fitted like the surface it is a child of, see _place_video
@@ -795,8 +790,8 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
         self.cameraSettingsBox.setToolTip(tip)
 
     def _update_stream_button(self):
-        """The button starts the video when the deck is on a network that this computer is on too, and stops it
-        while it goes on. At other times it is disabled, with the reason as its tooltip."""
+        """The button starts the video when the deck is on a network, and stops it while it goes on. At other times it
+        is disabled, with the reason as its tooltip."""
         controller = getattr(self, '_stream_controller', None)
         state = controller.state() if controller is not None else 'stopped'
         running = self._streaming or state in ('waiting', 'streaming', 'stalled')
@@ -907,12 +902,6 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
         if button is not None:
             button.setVisible(self._isConnected)
         self._update_stream_button()
-
-    def set_signal_strength(self, dbm):
-        """Set the signal strength of the network the deck has joined, None means no signal.
-        Only shown when the deck joins a network, as it is how well the deck hears that network."""
-        self._signal_dbm = dbm
-        self._update_signal()
 
     def _update_signal(self):
         """The status at the right of the toolbar, in three parts that each tell one thing: the connection (with the
@@ -1043,6 +1032,8 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
 
         # The settings are sent to the camera deck and read from it by a thread of the controller
         self._deck_controller = CameraDeckController(self)
+        self._deck_controller.contractVersionRead.connect(
+            lambda version: self._camera_panel.set_binning_excludes_rows(binning_excludes_rows(version)))
         self._deck_controller.settingsRead.connect(self._camera_settings_read)
         self._deck_controller.settingApplied.connect(self._camera_setting_applied)
         self._deck_controller.settingFailed.connect(self._camera_setting_failed)
@@ -1072,11 +1063,8 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
 
     def _apply_camera_setting(self, name, value):
         logger.info('Camera setting [%s] changed to [%s]', name, value)
-        if name == 'framing':
-            # The crop window, the scale, the skip and the binning come together, as the deck takes them together
-            crop, scale, skip, binning = value
-            # TODO: take the size from the stream itself once the lib delivers frames
-            self.set_stream_size(crop[2] // (skip[0] * binning[0] * scale), crop[3] // (skip[1] * binning[1] * scale))
+        # The size of the video follows the framing the deck took (_camera_setting_applied) and the frames that come
+        # (_show_frame), so a framing the deck refuses does not change it
         self._deck_controller.request(name, value)
 
     def _camera_settings_read(self, values, unavailable):
@@ -1358,13 +1346,8 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
             lg.add_variable(self.LOG_NAME_SUPERVISOR_INFO)
 
         # Full supervisor info is available from protocol version 7, hide it for earlier versions
+        # No room is kept for it when hidden, see __init__
         self._supervisor_info_supported = self._helper.cf.platform.get_protocol_version() >= 7
-        if not self._supervisor_info_supported:
-            # No room is kept for it either, there is nothing to show
-            for widget in (self.supervisorTitleLabel, self.supervisorStateLabel):
-                policy = widget.sizePolicy()
-                policy.setRetainSizeWhenHidden(False)
-                widget.setSizePolicy(policy)
         self._update_supervisor_state_label(True)
 
         try:

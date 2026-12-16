@@ -166,6 +166,9 @@ class TabTest(unittest.TestCase):
     def setUp(self):
         helper = mock.MagicMock()
         helper.cf.platform.get_protocol_version.return_value = 8
+        # No camera deck and no Wifi on the Crazyflie: the tests tell the tab what the deck does themselves
+        helper.cf.camera = None
+        helper.cf.wifi = None
         self.tab = tab_module.WifiCameraTab(helper)
         self.stats = StreamStats(0, 0, 0.0, 0, 0, 0)
         self.tab._stream_controller.stats = lambda: self.stats

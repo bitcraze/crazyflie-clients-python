@@ -87,10 +87,6 @@ class VideoWidget(QWidget):
         self._banner = text
         self.update()
 
-    def image_size(self):
-        """The size of the picture in pixels, None if there is none"""
-        return QSize(self._image.width(), self._image.height()) if self._image is not None else None
-
     # ---- choosing a part of the picture with a box
 
     def start_selection(self, snap=None):

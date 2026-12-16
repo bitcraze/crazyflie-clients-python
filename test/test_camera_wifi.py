@@ -22,12 +22,29 @@ from cfclient.utils.camera_wifi import (AP_ADDRESS, CameraWifi, StaticAddress, a
 PASSWORD = FakeWifi.PASSWORD
 
 
+def idle_mock():
+    """A cf.wifi of MagicMock whose deck is on no network, which a scan needs"""
+    fake = MagicMock()
+    fake.state.return_value = WifiState.DISCONNECTED
+    return fake
+
+
 def make(**arguments):
     fake = FakeWifi(scan_seconds=0.01, join_seconds=0.01, **arguments)
     return CameraWifi(fake, fake.contracts), fake
 
 
 class ScanTest(unittest.TestCase):
+    def test_a_deck_on_a_network_or_joining_one_is_not_scanned(self):
+        for state in (WifiState.CONNECTING, WifiState.CONNECTED, WifiState.FAILED):
+            fake = idle_mock()
+            fake.state.return_value = state
+            with self.assertRaises(CameraDeckError) as raised:
+                CameraWifi(fake, MagicMock()).scan('SE')
+            self.assertEqual(raised.exception.kind, 'busy')
+            fake.scan.assert_not_called()
+            fake.set_country.assert_not_called()
+
     def test_the_networks_come_strongest_first_with_text_names(self):
         wifi, _ = make(access_points=[('Far', -80, 1, 0, '00:00:00:00:00:01'),
                                       ('Near', -30, 6, 3, '00:00:00:00:00:02')])
@@ -39,7 +56,7 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(camera_wifi.security_name(0xff), 'unknown')
 
     def test_a_name_that_is_not_text_is_still_shown(self):
-        fake = MagicMock()
+        fake = idle_mock()
         fake.scan.return_value = [AccessPoint(b'\xff\xfebad', -40, 1, WifiAuth.OPEN, bytes(6))]
         found = CameraWifi(fake, None).scan()
         self.assertIn('bad', found[0].ssid)
@@ -105,7 +122,7 @@ class JoinTest(unittest.TestCase):
 
     def test_a_deck_that_is_not_ready_is_said_in_words(self):
         from cflib.crazyflie.apiservice import EndpointNotReadyError
-        fake = MagicMock()
+        fake = idle_mock()
         fake.scan.side_effect = EndpointNotReadyError('deck:bcCam is not ready')
         with self.assertRaises(CameraDeckError) as raised:
             CameraWifi(fake, None).scan()
@@ -280,7 +297,7 @@ class ChannelAndClientsTest(unittest.TestCase):
 class NoAnswerTest(unittest.TestCase):
     def test_a_deck_that_does_not_answer_is_said_in_words(self):
         from cflib.crazyflie.apiservice import CrazyflieApiserviceError, FirmwareErrno
-        wifi = MagicMock()
+        wifi = idle_mock()
         wifi.set_country.side_effect = CrazyflieApiserviceError(FirmwareErrno.ETIMEDOUT, False)
         with self.assertRaises(CameraDeckError) as raised:
             CameraWifi(wifi, MagicMock()).scan('SE')

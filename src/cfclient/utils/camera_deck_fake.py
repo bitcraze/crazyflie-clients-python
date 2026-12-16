@@ -52,7 +52,7 @@ from cflib.crazyflie.wifi import (AccessPoint, IpInfo, WifiAuth, WifiConnectErro
 
 from cfclient.utils.camera_deck import (AE_PERIODS_MAX, AE_PERIODS_MIN, AE_RANGE_MAX, AE_SPEED_MAX, AE_ZONE_COUNT,
                                         AE_ZONE_WEIGHT_MAX, AWB_FINE_SPEED_MAX, AWB_MIN_BRIGHTNESS_MAX,
-                                        AWB_TOLERANCE_MAX, CAMERA_CONTRACT, DEFAULT_FRAMING,
+                                        AWB_TOLERANCE_MAX, DEFAULT_FRAMING,
                                         EXPOSURE_MAX_US,
                                         GAIN_ANALOG_MAX, GAIN_ANALOG_MIN, GAIN_DIGITAL_VALUES, GAIN_MAX_RAW,
                                         JPEG_QUALITY_MAX, JPEG_QUALITY_MIN,
@@ -103,14 +103,16 @@ class FakeCameraEndpoint:
 
     without is the paths to leave out, to try a firmware that does not have them yet. With exposure_rows the
     exposure is in sensor rows (16 bit), like in the first firmware, and not in microseconds (32 bit): the client
-    has to refuse to use it then.
+    has to refuse to use it then. contract_version is the version of the camera contract that it has: (0, 2) is the
+    firmware where binning refuses skipping of rows too.
 
     The Wifi of the deck is in FakeWifi.
     """
 
     path = ENDPOINT_PATH
 
-    def __init__(self, without=(), exposure_rows=False):
+    def __init__(self, without=(), exposure_rows=False, contract_version=(0, 1)):
+        self.contract_version = tuple(contract_version)
         self._without = set(without)
         self._rows = exposure_rows
         self.calls = []
@@ -208,7 +210,7 @@ class FakeCameraEndpoint:
         """The binding of the camera paths, like ApiserviceEndpoint.contract of cflib"""
         if self.unreadable is not None:
             raise ContractNotFoundError(contract, [(self, self.unreadable)])
-        if contract != CAMERA_CONTRACT:
+        if contract != 'bcCam.camera@%d.%d' % self.contract_version:
             raise ContractNotFoundError(contract, [])
         return FakeCameraBinding(self)
 
@@ -314,7 +316,7 @@ class FakeCameraEndpoint:
             raise _error(ApiserviceErrorCode.INVALID_VALUE, 'framing takes %d bytes, got %d' % (
                 FRAMING_BYTES, len(value)))
         framing = _unpack_framing(value)
-        reason = check_framing(framing)
+        reason = check_framing(framing, self.contract_version)
         if reason:
             raise _error(ApiserviceErrorCode.INVALID_VALUE, reason)
         self._state[path] = bytes(value)
@@ -429,7 +431,6 @@ class FakeStorage:
         self.budget = budget
         self.max_script_size = max_script_size
         self.online = True
-        self.version_ok = True
         self._scripts = {}      # name -> (steps, size)
 
     def stored(self, endpoint, name=''):
@@ -498,6 +499,10 @@ class FakeCameraBinding:
     def __init__(self, endpoint):
         self.endpoint = endpoint
 
+    @property
+    def version(self):
+        return self.endpoint.contract_version
+
     def path(self, path):
         return '%s.%s' % (self.namespace, path)
 
@@ -527,7 +532,7 @@ class FakeCrazyflie:
 def fake_deck(endpoint=None):
     """A CameraDeck of the client over cf.camera of cflib over a fake endpoint"""
     cf = FakeCrazyflie(endpoint or FakeCameraEndpoint())
-    return CameraDeck(cf.camera, cf.storage)
+    return CameraDeck(cf.camera, cf.storage, contract_version=cf.apiservice.endpoint(None).contract_version)
 
 
 class FakeContract:

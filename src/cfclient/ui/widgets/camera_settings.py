@@ -47,7 +47,7 @@ from cfclient.utils.camera_deck import (AE_DEFAULTS, AE_PERIODS_MAX, AE_PERIODS_
                                         AWB_MAX_BRIGHTNESS_MAX, AWB_MIN_BRIGHTNESS_MAX, AWB_SPEED_MAX,
                                         AWB_TOLERANCE_MAX, CROP_HEIGHT_STEP,
                                         CROP_POSITION_STEP, CROP_WIDTH_STEP, DEFAULT_FRAMING, EXPOSURE_MAX_US,
-                                        EXPOSURE_MIN_US, GAIN_ANALOG_MAX, GAIN_ANALOG_MIN, GAIN_ANALOG_UNIT,
+                                        GAIN_ANALOG_MAX, GAIN_ANALOG_MIN, GAIN_ANALOG_UNIT,
                                         GAIN_DIGITAL_VALUES, GAIN_MAX, JPEG_QUALITY_MAX, JPEG_QUALITY_MIN,
                                         NOISE_REDUCTION_STRENGTH_MAX,
                                         PICTURE_DEFAULTS, SATURATION_MAX, SHARPNESS_MAX, VIEW_HEIGHT,
@@ -75,6 +75,9 @@ CROP_TOOLTIPS = {
 # The exposure slider goes in steps on a logarithmic scale, as the exposure goes from a fraction of a millisecond
 # to 800 ms
 EXPOSURE_SLIDER_STEPS = 1000
+# Where the exposure slider starts, as its scale is logarithmic and cannot start at 0. It is below one sensor row, so
+# the deck makes it one row and the slider shows what the deck uses.
+EXPOSURE_SLIDER_MIN_US = 10
 DEFAULT_EXPOSURE_US = 10000
 # The limits on the frame rate that are offered, None is no limit
 FRAME_RATE_LIMITS = [None, 30, 15, 10, 5]
@@ -130,14 +133,15 @@ INFO_SKIP = _info(
      'they are rounded to those.',
      'Scaled output resolution: it is smaller still by the factor chosen there.'],
     ['Skipping only columns or only rows changes the proportions of the picture.',
-     'Skipping columns is not possible together with binning.',
+     'Skipping columns is not possible together with binning. With the newest camera deck firmware, skipping rows '
+     'is not either.',
      'The video restarts briefly when this changes.'])
 INFO_BINNING = _info(
     'The sensor blends every two neighbouring columns into one, so the picture is half as wide with the same '
     'field of view, and less noisy than when columns are skipped.',
     ['Crop window: its width has to be a multiple of 32, and the sizes on offer follow it.',
-     'Skip: columns cannot be skipped at the same time, rows can. Binning takes columns only, so skipping rows '
-     'by 2 as well keeps the proportions.',
+     'Skip: columns cannot be skipped at the same time. Rows can, except with the newest camera deck firmware. '
+     'Binning takes columns only, so skipping rows by 2 as well keeps the proportions where it is allowed.',
      'Scaled output resolution: a quarter needs the crop to start at a multiple of 16.'],
     ['The picture is narrower than it is tall in proportion unless rows are skipped by 2.',
      'The video restarts briefly when this changes.'])
@@ -164,7 +168,8 @@ INFO_EXPOSURE_TIME = _info(
     ['Brightness: shorter is darker, so it needs more gain (grain). Longer is brighter and cleaner.',
      'Motion: longer exposures smear moving things.',
      'Frame rate: it drops once the exposure is longer than one frame (about 33 ms at 30 fps).'],
-    ['The camera rounds it to a whole number of sensor rows, so it can end up a little different.',
+    ['The camera rounds it to a whole number of sensor rows, so it can end up a little different. The shortest is '
+     'one row, a few tens of microseconds.',
      'Under mains-powered lights, use a multiple of 10 ms (50 Hz) or 8.3 ms (60 Hz) to avoid dark bands.',
      'Only used with manual exposure.'])
 # S15
@@ -432,13 +437,14 @@ def _set_row_tooltip(widget, text):
 
 def exposure_us(position):
     """The exposure in microseconds at a position of the exposure slider, it goes in steps on a logarithmic scale"""
-    return round(EXPOSURE_MIN_US * (EXPOSURE_MAX_US / EXPOSURE_MIN_US) ** (position / EXPOSURE_SLIDER_STEPS))
+    ratio = EXPOSURE_MAX_US / EXPOSURE_SLIDER_MIN_US
+    return round(EXPOSURE_SLIDER_MIN_US * ratio ** (position / EXPOSURE_SLIDER_STEPS))
 
 
 def exposure_position(microseconds):
     """The position of the exposure slider for an exposure in microseconds"""
-    microseconds = min(max(microseconds, EXPOSURE_MIN_US), EXPOSURE_MAX_US)
-    return round(math.log(microseconds / EXPOSURE_MIN_US) / math.log(EXPOSURE_MAX_US / EXPOSURE_MIN_US)
+    microseconds = min(max(microseconds, EXPOSURE_SLIDER_MIN_US), EXPOSURE_MAX_US)
+    return round(math.log(microseconds / EXPOSURE_SLIDER_MIN_US) / math.log(EXPOSURE_MAX_US / EXPOSURE_SLIDER_MIN_US)
                  * EXPOSURE_SLIDER_STEPS)
 
 
@@ -523,6 +529,8 @@ class CameraSettingsPanel(QWidget):
         self._locked = False
         self._lock_tip = ''
         self._store_busy = False
+        # Whether binning refuses skipping of rows too, as on firmware with camera contract 0.2
+        self._binning_excludes_rows = False
         self._store_buttons = []
         self._store_label = None
 
@@ -589,6 +597,12 @@ class CameraSettingsPanel(QWidget):
         window = selection_to_crop(rect, picture_size, crop, self._current_steps())
         if window != crop and self._apply_crop is not None:
             self._apply_crop(window)
+
+    def set_binning_excludes_rows(self, excludes):
+        """Whether the deck refuses binning with skipping of rows, and not only of columns"""
+        self._binning_excludes_rows = excludes
+        for refresh in self._refreshers:
+            refresh()
 
     def set_unavailable(self, names):
         """Grey out the settings the camera deck does not have. The rest are available."""
@@ -783,8 +797,8 @@ class CameraSettingsPanel(QWidget):
         section.content_layout.addWidget(resolution_row)
         self._rows['framing_resolution'] = resolution_row
 
-        # What the sensor leaves out or blends before the picture is made. Binning of columns and skipping of columns
-        # cannot go together, which is shown by turning the other one off.
+        # What the sensor leaves out or blends before the picture is made. Binning and skipping of columns cannot go
+        # together, nor of rows on newer firmware, which is shown by turning the other one off.
         skip_x = self._segmented('skip_x', ['1\u00d7', '2\u00d7', '3\u00d7', '4\u00d7'], [1, 2, 3, 4], emit=False)
         skip_y = self._segmented('skip_y', ['1\u00d7', '2\u00d7', '3\u00d7', '4\u00d7'], [1, 2, 3, 4], emit=False)
         bin_x = self._segmented('binning_x', ['Off', '2\u00d7'], [1, 2], emit=False)
@@ -805,11 +819,17 @@ class CameraSettingsPanel(QWidget):
 
         def update_exclusive():
             skip, binning = factors()
-            _set_row_enabled(skip_x_row, binning[0] == 1)
-            _set_row_enabled(bin_x_row, skip[0] == 1)
+            binned = binning[0] == 2
+            rows_too = self._binning_excludes_rows
+            skipped = skip[0] > 1 or (rows_too and skip[1] > 1)
+            _set_row_enabled(skip_x_row, not binned)
+            _set_row_enabled(skip_y_row, not (binned and rows_too))
+            _set_row_enabled(bin_x_row, not skipped)
             if not self._locked:
-                _set_row_tooltip(skip_x_row, 'Not together with binning of columns' if binning[0] == 2 else '')
-                _set_row_tooltip(bin_x_row, 'Not together with skipping of columns' if skip[0] > 1 else '')
+                _set_row_tooltip(skip_x_row, 'Not together with binning' if binned else '')
+                _set_row_tooltip(skip_y_row, 'Not together with binning' if binned and rows_too else '')
+                _set_row_tooltip(bin_x_row, ('Not together with skipping of columns or rows' if rows_too
+                                             else 'Not together with skipping of columns') if skipped else '')
 
         for name, text in (('mirror', 'Mirror'), ('flip', 'Flip')):
             control = self._segmented(name, ['Off', 'On'], [False, True])

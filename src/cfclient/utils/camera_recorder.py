@@ -105,9 +105,15 @@ class CameraRecorder:
     def stop(self):
         """Finish the recording and close the file. Returns the RecordingResult."""
         self._stopping = True
-        if self._thread.is_alive():
-            self._queue.put(None)
-            self._thread.join(timeout=10)
+        # The end mark waits for room in the queue. The recorder frees a place each time it takes a frame, but it can
+        # end by itself and a frame can take that place first: then nobody makes room, so it is not waited for.
+        while self._thread.is_alive():
+            try:
+                self._queue.put(None, timeout=0.1)
+                break
+            except queue.Full:
+                continue
+        self._thread.join(timeout=10)
         return self._result
 
     def _run(self):

@@ -8,6 +8,7 @@ import struct
 import threading
 import time
 import unittest
+import unittest.mock
 
 from cfclient.utils import camera_stream
 from cfclient.utils.camera_stream import HEADER, PACKET_PAYLOAD, CameraStream, FrameAssembler
@@ -91,6 +92,30 @@ class FrameAssemblerTest(unittest.TestCase):
         self.assertIsNone(assembler.add(packets(1, jpeg(1000))[0]))
 
 
+class DeckRestartTest(unittest.TestCase):
+    def test_frames_of_a_deck_that_started_again_come_through(self):
+        assembler = FrameAssembler()
+        for number in (5000, 5001):
+            for p in packets(number, jpeg(3000)):
+                assembler.add(p)
+        half = packets(5002, jpeg(3000))
+        assembler.add(half[0])                    # the deck stops in the middle of a frame
+        data = jpeg(3000, 0x22)
+        results = [assembler.add(p) for p in packets(1, data)]       # and starts counting from the start
+        self.assertEqual(results[-1], (1, data))
+        self.assertEqual(assembler.lost, 1)       # the frame it stopped in
+
+    def test_a_late_packet_is_still_not_a_restart(self):
+        assembler = FrameAssembler()
+        for p in packets(100, jpeg(3000)):
+            assembler.add(p)
+        late = packets(97, jpeg(3000))
+        self.assertIsNone(assembler.add(late[0]))
+        data = jpeg(3000, 0x33)
+        results = [assembler.add(p) for p in packets(101, data)]
+        self.assertEqual(results[-1], (101, data))
+
+
 class FakeDeck(threading.Thread):
     """Waits for a registration and then sends frames to whoever sent it, like the deck"""
 
@@ -170,6 +195,15 @@ class CameraStreamTest(unittest.TestCase):
             deck.stop()
             camera_stream.REGISTER_AFTER_SILENCE = old
         self.assertGreaterEqual(deck.registrations, 2)
+
+    def test_an_error_that_stops_the_stream_from_its_own_thread_is_told(self):
+        errors = []
+        stream = CameraStream('127.0.0.1', 9, on_error=lambda message: (errors.append(message), stream.stop()))
+        with unittest.mock.patch.object(socket.socket, 'sendto', side_effect=OSError('unreachable')):
+            stream.start()
+            stream._thread.join(2)
+        self.assertFalse(stream._thread.is_alive())
+        self.assertEqual(len(errors), 1)
 
     def test_stop_ends_the_thread(self):
         deck = FakeDeck([])

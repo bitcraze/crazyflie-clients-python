@@ -58,6 +58,9 @@ PACKET_PAYLOAD = 1400
 MAX_PACKETS_PER_FRAME = 1024 * 1024 // PACKET_PAYLOAD + 2
 # Frames that are still not complete when this many newer ones have started are given up
 KEEP_INCOMPLETE = 4
+# The deck numbers its frames from when it started. A frame this far behind the newest one is not a late packet, which
+# is at most a few frames late, but a deck that has started again: the numbering starts over
+RESTARTED_BEHIND = 64
 # A frame is at most 1 MB and the packets of a frame come in a burst, so the buffer has to hold some frames
 RECEIVE_BUFFER = 4 * 1024 * 1024
 # Register again after this long without anything from the deck, which also gets it going again after a restart
@@ -88,6 +91,8 @@ class FrameAssembler:
         number, index, count = HEADER.unpack_from(packet)
         if not 0 < count <= MAX_PACKETS_PER_FRAME or index >= count:
             return None
+        if self._newest is not None and number < self._newest - RESTARTED_BEHIND:
+            self._start_over()
         if self._newest is None or number > self._newest:
             self._newest = number
         if number < self._newest - KEEP_INCOMPLETE:
@@ -108,6 +113,12 @@ class FrameAssembler:
         for old in [n for n in self._frames if n < number]:
             self._give_up(old)
         return self._jpeg(number, parts, count)
+
+    def _start_over(self):
+        """The deck started again: the frames of before will not be completed, and the new numbers are lower"""
+        for old in list(self._frames):
+            self._give_up(old)
+        self._newest = None
 
     def _give_up_old_frames(self):
         for old in [n for n in self._frames if n < self._newest - KEEP_INCOMPLETE]:
@@ -155,8 +166,10 @@ class CameraStream:
         self._thread.start()
 
     def stop(self):
+        """Stop receiving and close the socket. It can be called from on_error, in the thread of the stream, which
+        then ends by itself."""
         self._stop.set()
-        if self._thread is not None:
+        if self._thread is not None and self._thread is not threading.current_thread():
             self._thread.join(timeout=2)
         if self._socket is not None:
             self._socket.close()

@@ -27,8 +27,8 @@
 
 
 """
-Starts and stops the video stream of the camera deck for the UI. Finding the deck and receiving and decoding the
-frames are done in threads, the UI only gets Qt signals.
+Starts and stops the video stream of the camera deck for the UI. Receiving and decoding the frames are done in
+threads, the UI only gets Qt signals.
 
 The UI is only told that there is a frame, and asks for the newest one, so a UI that is slow does not get a queue of
 old frames.
@@ -49,11 +49,11 @@ __all__ = ['CameraStreamController']
 
 logger = logging.getLogger(__name__)
 
-# No frames for this long, and the stream has stalled
 # How long the first frame is waited for, in seconds, before it is told that the deck does not answer
 WAIT_SECONDS = 8.0
 NO_ANSWER_MESSAGE = ('The camera deck does not answer. It may have lost the network: check its Wifi in '
                      '"Wifi Camera Settings", or switch the camera deck off and on.')
+# No frames for this long, in seconds, and the stream has stalled
 STALL_SECONDS = 3.0
 STATS_INTERVAL_MS = 500
 
@@ -64,7 +64,7 @@ class CameraStreamController(QObject):
     stateChanged = pyqtSignal(str, str)
     # There is a new frame, get it with latest_frame()
     frameAvailable = pyqtSignal()
-    # The frame rate, the frames lost so far and the size of the last frame
+    # The frame rate and the frames lost so far
     statsChanged = pyqtSignal(float, int)
     # A recording ended by itself, with a RecordingResult. One that is stopped with stop_recording() is not told.
     recordingFinished = pyqtSignal(object)
@@ -121,9 +121,6 @@ class CameraStreamController(QObject):
         recorder, self._recorder = self._recorder, None
         return recorder.stop() if recorder is not None else None
 
-    def is_recording(self):
-        return self._recorder is not None
-
     def _recording_finished(self, result):
         # The recorder ended itself, from its own thread
         self._recorder = None
@@ -146,8 +143,7 @@ class CameraStreamController(QObject):
         if not host:
             self._fail(token, 'The camera deck of this Crazyflie has no address on the network.')
             return
-        ip = host
-        stream = CameraStream(ip, on_frame=lambda jpeg, number: self._frame(jpeg, token, number),
+        stream = CameraStream(host, on_frame=lambda jpeg, number: self._frame(jpeg, token, number),
                               on_error=lambda message: self._fail(token, message))
         with self._lock:
             if token != self._token:

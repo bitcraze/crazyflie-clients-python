@@ -99,6 +99,8 @@ NO_ADDRESS_MESSAGE = ('The camera deck joined the network but did not get an add
                       'a DHCP server?')
 NO_NETWORK_MESSAGE = 'The camera deck did not start its network in time.'
 SCAN_WHILE_AP_MESSAGE = 'The camera deck cannot scan while it runs its own network. Disconnect it first.'
+SCAN_ON_NETWORK_MESSAGE = ('The camera deck is on a network, or joining one. Disconnect it first: a scan then can make '
+                           'it stop answering.')
 COUNTRY_REJECTED_MESSAGE = 'The camera deck does not know the country %s.'
 
 # The countries the deck takes for the country setting of bitcraze.wifi 0.1, with the Wifi channels it may use there,
@@ -302,6 +304,14 @@ class CameraWifi:
         """The networks the deck finds, as AccessPoint, the strongest first. Blocks for the seconds of the scan. The
         deck scans the channels of its country: country, when given, is set first, which the deck takes for the scan
         while it is not on a network. Raises CameraDeckError."""
+        # Asked each time, as what a UI showed can be old or not known yet: a scan while the deck is on a network, or
+        # joining one, can make it stop answering until it is switched off and on
+        try:
+            state = self._wifi.state()
+        except Exception as e:
+            raise self._error(e, 'The scan failed')
+        if state != WifiState.DISCONNECTED:
+            raise CameraDeckError('busy', SCAN_ON_NETWORK_MESSAGE)
         if country:
             self.set_country(country)
         try:
