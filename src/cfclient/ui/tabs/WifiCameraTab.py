@@ -970,7 +970,7 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
         channel, _ = self._deck_channel_and_clients()
         if self._radio is None or channel is None:
             return None
-        return channels.overlap_text(channel, *self._radio)
+        return channels.overlap_text(channel, *self._radio, self._deck_wifi.channel_width, self._deck_wifi.center_freq)
 
     def _details(self):
         own_network = self._wifi_mode == WifiMode.CREATE
@@ -978,7 +978,8 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
         return details_html(self._camera_status(), self._streaming, self._stalled,
                             self._health.summary() if self._streaming else None,
                             network=self._own_network if own_network else self._network,
-                            dbm=None if own_network else self._signal_dbm, own_network=own_network, channel=channel,
+                            dbm=None if own_network else self._signal_dbm, own_network=own_network,
+                            channel=channels.channel_text(channel, self._deck_wifi.channel_width) if channel else None,
                             clients=clients, address=self._deck_address(), radio_overlap=self._radio_overlap(),
                             recent=self._health.summary(RECENT_SECONDS) if self._streaming else None,
                             pc_on_network=self._pc_on_network)

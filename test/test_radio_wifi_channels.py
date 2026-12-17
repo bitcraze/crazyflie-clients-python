@@ -5,7 +5,8 @@ uv run python -m unittest discover test
 
 import unittest
 
-from cfclient.utils.radio_wifi_channels import overlap_text, radio_of_uri, wifi_frequency
+from cfclient.utils.radio_wifi_channels import (compatible_radio_channels, conflicts, overlap_text, radio_of_uri,
+                                                wifi_frequency)
 
 
 class RadioOfUriTest(unittest.TestCase):
@@ -35,6 +36,28 @@ class OverlapTextTest(unittest.TestCase):
     def test_channel_14_is_where_it_is(self):
         self.assertEqual(wifi_frequency(14), 2484)
         self.assertIsNotNone(overlap_text(14, 80, 2))
+
+
+class WideChannelTest(unittest.TestCase):
+    def test_a_wide_channel_reaches_further_on_the_side_of_its_center(self):
+        # Wifi channel 6, 2437 MHz, with the second half above it: 2427 to 2467 MHz
+        self.assertFalse(conflicts(65, 2, 6))
+        self.assertTrue(conflicts(65, 2, 6, 40, 2447))
+        # and with the second half below it: 2407 to 2447 MHz
+        self.assertFalse(conflicts(65, 2, 6, 40, 2427))
+        self.assertTrue(conflicts(8, 2, 6, 40, 2427))
+        self.assertFalse(conflicts(8, 2, 6, 40, 2447))
+
+    def test_the_advice_leaves_out_the_whole_channel(self):
+        headline, advice = overlap_text(6, 65, 2, 40, 2447)
+        self.assertEqual(headline, 'Wifi channel 6 (40 MHz wide) may disturb the radio link on radio channel 65.')
+        self.assertEqual(advice, 'Use radio channel 0\u201320 or 74\u201380 instead (change it in Configure 2.x).')
+
+    def test_20_mhz_is_the_same_whether_it_is_known_or_not(self):
+        for channel in range(1, 15):
+            known = compatible_radio_channels(channel, 2, 20, wifi_frequency(channel))
+            for unknown in ((None, None), (0, 0), (40, None)):
+                self.assertEqual(compatible_radio_channels(channel, 2, *unknown), known)
 
 
 if __name__ == '__main__':

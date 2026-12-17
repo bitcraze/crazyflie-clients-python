@@ -73,6 +73,10 @@ WARNING_STYLE = 'QLabel { background-color: %s; border: 1px solid %s; border-rad
 WARNING_ICON = os.path.join(ICON_PATH, 'exclamation-triangle-fill.svg')
 
 
+# No network is picked from the scan: name, channel, security, channel width and center frequency
+NO_NETWORK = (None,) * 5
+
+
 class LinkKind(Enum):
     NONE = 1    # Not connected to a Crazyflie
     RADIO = 2   # Connected over radio
@@ -286,13 +290,13 @@ def country_items():
 
 
 def networks_from_scan(access_points):
-    """One network per name from the access points of a scan, a list of (name, channel, signal, security). A network
-    can have several access points: the strongest one is shown. Hidden networks, which have no name, are left out as
-    there is nothing to pick them by."""
+    """One network per name from the access points of a scan, a list of (name, channel, signal, security, channel width,
+    center frequency). A network can have several access points: the strongest one is shown. Hidden networks, which have
+    no name, are left out as there is nothing to pick them by."""
     best = {}
     for ap in sorted(access_points, key=lambda ap: ap.rssi, reverse=True):
         if ap.ssid and ap.ssid not in best:
-            best[ap.ssid] = (ap.ssid, ap.channel, ap.rssi, ap.security)
+            best[ap.ssid] = (ap.ssid, ap.channel, ap.rssi, ap.security, ap.channel_width, ap.center_freq)
     return list(best.values())
 
 
@@ -330,10 +334,11 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
         # The radio channel and speed of the Crazyflie, None until they have been read
         self._radio_channel = None
         self._radio_speed = None
-        # The Wifi channel of the network the deck is on, and of the network picked from the scan
-        self._deck_wifi_channel = None
+        # The Wifi channel of the network the deck is on, with its width and center frequency
+        self._deck_wifi_channel = (None, None, None)
         self._scan_networks = []
-        self._selected_network = (None, None, None)     # name, channel and security of the one picked from a scan
+        # Name, channel, security, channel width and center frequency of the network picked from a scan
+        self._selected_network = NO_NETWORK
         # What was last sent to the deck, to say what to do next when it has worked
         self._last_setup = None
         # What came of remembering the network in the Crazyflie after the last join: '' for it did not matter,
@@ -780,7 +785,10 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
             self._show_deck_country(status.country)
         # The channel the deck is on, joined or its own, which the radio of the Crazyflie has to keep away from
         on_network = status is not None and state in ('got_ip', 'connected')
-        self.set_wifi_channel(status.channel if on_network else None)
+        if on_network:
+            self.set_wifi_channel(status.channel, status.channel_width, status.center_freq)
+        else:
+            self.set_wifi_channel(None)
         own = status is not None and status.mode == 'access_point'
         if state == 'got_ip':
             if own:
@@ -880,8 +888,8 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
         self.statusHintLabel.setVisible(bool(text))
         self._fit_size()
 
-    def _on_scan_result_clicked(self, name, channel=None, security=None):
-        self._selected_network = (name, channel, security)
+    def _on_scan_result_clicked(self, name, channel=None, security=None, width=None, center=None):
+        self._selected_network = (name, channel, security, width, center)
         self.networkNameEdit.setText(name)
         self._update_security_state()
         self._update_connect_button()
@@ -903,7 +911,7 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
     def _on_network_name_edited(self, text):
         # The channel is only known for a network picked from the scan, not for one that is typed
         if text != self._selected_network[0]:
-            self._selected_network = (None, None, None)
+            self._selected_network = NO_NETWORK
             self._update_security_state()
             self._update_channel_guidance()
             self._update_connect_button()
@@ -924,13 +932,12 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
             QIcon(os.path.join(ICON_PATH, icon)).pixmap(STATUS_ICON_SIZE, STATUS_ICON_SIZE))
 
     def set_scan_results(self, networks):
-        """Show the networks found by a scan, as names, or tuples of (name, wifi channel, signal in dBm, security)
-        of which the last ones can be left out"""
+        """Show the networks found by a scan, as names, or tuples of (name, wifi channel, signal in dBm, security,
+        channel width, center frequency) of which the last ones can be left out"""
         self._scan_networks = []
         for network in networks:
-            name, channel, rssi, security = ((network if isinstance(network, tuple) else (network,)) +
-                                             (None, None, None))[:4]
-            self._scan_networks.append((name, channel, rssi, security))
+            network = network if isinstance(network, tuple) else (network,)
+            self._scan_networks.append((network + (None,) * 5)[:6])
         self._update_scan_buttons()
 
     def _update_scan_buttons(self):
@@ -942,10 +949,12 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
                 widget.setParent(None)
                 widget.deleteLater()
         buttons = []
-        for name, channel, rssi, security in self._scan_networks:
+        for name, channel, rssi, security, width, center in self._scan_networks:
             notes = []
             if channel is not None:
                 notes.append('channel %d' % channel)
+            if width and width > channels.DEFAULT_WIFI_WIDTH_MHZ:
+                notes.append('%d MHz' % width)
             if rssi is not None:
                 notes.append('%d dBm' % rssi)
             if security in SECURITY_NOTES:
@@ -953,7 +962,7 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
             overlaps = False
             if channel is not None and channel not in country_channels(self._country()):
                 notes.append('not allowed in %s' % country_name(self._country()))
-            elif channel is not None and self._conflicts_with_radio(channel):
+            elif channel is not None and self._conflicts_with_radio(channel, width, center):
                 overlaps = True
             button = _NetworkButton(name, ', '.join(notes))
             if security is not None:
@@ -962,9 +971,9 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
                 # An icon, which is not cut off like the end of the text can be
                 button.setIcon(QIcon(WARNING_ICON))
                 button.setToolTip('%s\n%s' % (button.toolTip(), ' '.join(channels.overlap_text(
-                    channel, self._radio_channel, self._radio_speed))))
-            button.clicked.connect(lambda checked=False, n=name, c=channel, sec=security:
-                                   self._on_scan_result_clicked(n, c, sec))
+                    channel, self._radio_channel, self._radio_speed, width, center))))
+            button.clicked.connect(lambda checked=False, n=name, c=channel, sec=security, w=width, f=center:
+                                   self._on_scan_result_clicked(n, c, sec, w, f))
             layout.addWidget(button)
             buttons.append(button)
         self._size_scan_list(buttons)
@@ -1130,9 +1139,10 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
         self._pick_safe_default_channel()
         self._update_channel_guidance()
 
-    def set_wifi_channel(self, channel):
-        """Tell the dialog the Wifi channel the deck is on now, None when not on a network"""
-        self._deck_wifi_channel = channel
+    def set_wifi_channel(self, channel, width=None, center=None):
+        """Tell the dialog the Wifi channel the deck is on now, None when not on a network, with its width and center
+        frequency in MHz, None when not known"""
+        self._deck_wifi_channel = (channel, width, center)
         self._update_channel_guidance()
 
     def _radio(self):
@@ -1141,18 +1151,19 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
             return channels.DEFAULT_RADIO_CHANNEL, channels.DEFAULT_RADIO_SPEED
         return self._radio_channel, self._radio_speed
 
-    def _conflicts_with_radio(self, wifi_channel):
+    def _conflicts_with_radio(self, wifi_channel, width=None, center=None):
         """If the Wifi channel overlaps the radio channel, False when the radio channel is not known"""
         if self._radio_channel is None:
             return False
-        return channels.conflicts(self._radio_channel, self._radio_speed, wifi_channel)
+        return channels.conflicts(self._radio_channel, self._radio_speed, wifi_channel, width, center)
 
     def _update_channel_guidance(self, *_):
         """Warn where a Wifi channel may disturb the radio link: the channel picked for the deck's own network, the one
         of the network picked from the scan, and the one the deck is on now. Only advice, nothing is blocked."""
         radio_channel, speed = self._radio()
         warning_icon = QIcon(WARNING_ICON)
-        # Create: the Wifi channel is chosen here, so the advice is another Wifi channel
+        # Create: the Wifi channel is chosen here, so the advice is another Wifi channel. The deck's own network is
+        # always 20 MHz wide.
         for index in range(self.createChannelCombo.count()):
             channel = self.createChannelCombo.itemData(index)
             overlaps = self._conflicts_with_radio(channel)
@@ -1169,21 +1180,21 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
         self._set_warning(self.createChannelHintLabel, warning)
 
         # Join: the network decides the Wifi channel, so it is the radio channel that can be changed
-        name, network_channel, _ = self._selected_network
+        _, network_channel, _, width, center = self._selected_network
         if not self._network_channel_allowed():
             warning = ('This network cannot be joined in %s.' % country_name(self._country()),
                        CHANNEL_NOT_ALLOWED_HINT % (network_channel, country_name(self._country())))
-        elif network_channel is not None and self._conflicts_with_radio(network_channel):
-            warning = channels.overlap_text(network_channel, radio_channel, speed)
+        elif network_channel is not None and self._conflicts_with_radio(network_channel, width, center):
+            warning = channels.overlap_text(network_channel, radio_channel, speed, width, center)
         else:
             warning = None
         self._set_warning(self.joinChannelHintLabel, warning)
 
         # The network the deck is on now
-        wifi = self._deck_wifi_channel
+        wifi, width, center = self._deck_wifi_channel
         warning = None
-        if wifi is not None and self._conflicts_with_radio(wifi):
-            warning = channels.overlap_text(wifi, radio_channel, speed)
+        if wifi is not None and self._conflicts_with_radio(wifi, width, center):
+            warning = channels.overlap_text(wifi, radio_channel, speed, width, center)
         self._set_warning(self.statusChannelLabel, warning)
 
         self._update_scan_buttons()

@@ -55,10 +55,10 @@ def wait_for(condition, seconds=3.0):
 class NetworksFromScanTest(unittest.TestCase):
     def test_one_network_per_name_with_the_strongest_access_point(self):
         found = networks_from_scan([ap('Home', -76, 8), ap('Office', -50, 1, 0), ap('Home', -26, 6)])
-        self.assertEqual(found, [('Home', 6, -26, 3), ('Office', 1, -50, 0)])
+        self.assertEqual(found, [('Home', 6, -26, 3, None, None), ('Office', 1, -50, 0, None, None)])
 
     def test_hidden_networks_are_left_out(self):
-        self.assertEqual(networks_from_scan([ap('', -20), ap('Home', -60)]), [('Home', 1, -60, 3)])
+        self.assertEqual(networks_from_scan([ap('', -20), ap('Home', -60)]), [('Home', 1, -60, 3, None, None)])
 
     def test_nothing_found(self):
         self.assertEqual(networks_from_scan([]), [])
@@ -94,7 +94,7 @@ class ScanButtonTest(unittest.TestCase):
         self.assertEqual(dialog.scanButton.text(), 'Scan for Networks')
         self.assertEqual(self.names(dialog), ['QuatroGansos  (channel 8, -26 dBm)',
                                               'DIRECT-UpC48x Series  (channel 11, -51 dBm)',
-                                              'Guest  (channel 1, -80 dBm, open)'])
+                                              'Guest  (channel 1, 40 MHz, -80 dBm, open)'])
 
     def test_a_failed_scan_says_so(self):
         dialog = self.dialog(scan_fails=True)
@@ -478,13 +478,13 @@ class DeckChannelTest(unittest.TestCase):
         CameraWifi(self.fake, self.fake.contracts).join('Near13', FakeWifi.PASSWORD, country='SE')
         dialog.set_radio_settings(80, 2)
         dialog._read_status()
-        self.assertTrue(wait_for(lambda: dialog._deck_wifi_channel == 13))
+        self.assertTrue(wait_for(lambda: dialog._deck_wifi_channel == (13, 20, 2472)))
         self.assertIn('Wifi channel 13 may disturb the radio link on radio channel 80',
                       dialog.statusChannelLabel.text())
         self.assertIn('exclamation-triangle', dialog.statusChannelLabel.text())
         CameraWifi(self.fake, self.fake.contracts).leave()
         dialog._read_status()
-        self.assertTrue(wait_for(lambda: dialog._deck_wifi_channel is None))
+        self.assertTrue(wait_for(lambda: dialog._deck_wifi_channel[0] is None))
         self.assertFalse(dialog.statusChannelLabel.text())
 
 
@@ -540,6 +540,28 @@ class OverlapWarningTest(unittest.TestCase):
         buttons['Office13'].click()
         self.assertIn('may disturb the radio link', dialog.joinChannelHintLabel.text())
         self.assertIn('Configure 2.x', dialog.joinChannelHintLabel.text())
+
+    def test_a_wide_network_is_warned_about_for_its_whole_channel(self):
+        # Two networks on channel 6: only the wide one, with its second half above, reaches radio channel 60
+        dialog = ScanButtonTest.dialog(self, scan_seconds=0.02,
+                                       access_points=[('Wide', -40, 6, 3, '00:00:00:00:00:01', 2447),
+                                                      ('Narrow', -60, 6, 3, '00:00:00:00:00:02')])
+        dialog.show()
+        dialog.set_radio_settings(60, 2)
+        dialog.scanButton.click()
+        self.assertTrue(wait_for(lambda: dialog.scanButton.isEnabled()))
+        buttons = {b.text().split()[0]: b for b in dialog.findChildren(QPushButton) if '(' in b.text()}
+        self.assertFalse(buttons['Wide'].icon().isNull())
+        self.assertTrue(buttons['Narrow'].icon().isNull())
+        buttons['Wide'].click()
+        self.assertIn('Wifi channel 6 (40 MHz wide) may disturb', dialog.joinChannelHintLabel.text())
+        buttons['Narrow'].click()
+        self.assertFalse(dialog.joinChannelHintLabel.text())
+        # The same once the deck has joined it
+        CameraWifi(self.fake, self.fake.contracts).join('Wide', FakeWifi.PASSWORD)
+        dialog._read_status()
+        self.assertTrue(wait_for(lambda: dialog._deck_wifi_channel == (6, 40, 2447)))
+        self.assertIn('Wifi channel 6 (40 MHz wide) may disturb', dialog.statusChannelLabel.text())
 
     def test_a_channel_of_the_own_network_that_may_disturb_the_radio(self):
         dialog = self.dialog()

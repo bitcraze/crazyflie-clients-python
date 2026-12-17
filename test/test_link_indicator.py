@@ -187,9 +187,9 @@ class TabTest(unittest.TestCase):
         self.stats = StreamStats(frames, lost, 0.0, 0, frames * 40, lost * 3)
         self.tab._link_read(counters, rssi)
 
-    def joined(self, channel=1, pc_on_network=True):
+    def joined(self, channel=1, pc_on_network=True, width=None, center=None):
         status = camera_wifi.WifiStatus('got_ip', 'Bitcraze', '192.168.5.17', '255.255.255.0', '192.168.5.1',
-                                        '192.168.5.1', 'station', '', 'SE', channel, None)
+                                        '192.168.5.1', 'station', '', 'SE', channel, None, width, center)
         with mock.patch.object(tab_module, '_computer_is_on_network_of', lambda ip: pc_on_network):
             self.tab._deck_wifi_changed(status)
 
@@ -367,6 +367,17 @@ class TabTest(unittest.TestCase):
         self.assertLess(html.index('Radio conflict'), html.index('Connected to'))
         self.joined(1)
         self.assertTrue(tab.radioConflictChip.isHidden())
+
+    def test_a_wide_wifi_channel_is_warned_about_for_the_whole_of_it(self):
+        tab = self.tab
+        tab.connected('radio://0/60/2M/E7E7E7E7E7')
+        self.joined(6, width=20, center=2437)
+        self.assertTrue(tab.radioConflictChip.isHidden())
+        self.joined(6, width=40, center=2447)
+        self.assertFalse(tab.radioConflictChip.isHidden())
+        html = self.popup_text()
+        self.assertIn('Wifi channel 6 (40 MHz wide) may disturb the radio link on radio channel 60', html)
+        self.assertIn('<b>6 (40 MHz wide)</b>', html)
 
     def test_no_overlap_warning_over_usb_before_the_radio_is_read(self):
         self.tab.connected('usb://0')

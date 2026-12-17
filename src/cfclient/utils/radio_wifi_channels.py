@@ -37,7 +37,7 @@ __author__ = 'Bitcraze AB'
 __all__ = ['RADIO_CHANNEL_MAX', 'DEFAULT_RADIO_CHANNEL', 'DEFAULT_RADIO_SPEED', 'WIFI_CHANNELS',
            'WIFI_CHANNELS_ALLOWED', 'radio_frequency', 'wifi_frequency', 'conflicts',
            'compatible_radio_channels', 'compatible_wifi_channels', 'radio_ranges', 'format_ranges',
-           'radio_of_uri', 'overlap_text']
+           'radio_of_uri', 'channel_text', 'overlap_text']
 
 # The radio channel is at 2400 MHz + the channel number. The client's user guide says channels 0 to 80
 # are OK to use in most countries, higher ones may not be allowed, so never suggest those.
@@ -57,9 +57,10 @@ WIFI_CHANNEL_14_MHZ = 2484
 # and Crazyradio, then changed. The deck's Wifi antenna sits right next to the Crazyflie's radio, so a
 # strong Wifi signal can disturb the radio even when the channels do not overlap, which would need a
 # larger margin. Test different combinations and check the packet loss and the video.
-# Half the width of a Wifi channel: 20 MHz wide, plus the tails of the signal.
-# TODO: the width is not known yet (20 or 40 MHz, set by the network), 20 MHz is the most common.
-WIFI_HALF_WIDTH_MHZ = 11
+# The width of a Wifi channel when it is not known. The network sets it, to 20 or 40 MHz, and 20 is the most common.
+DEFAULT_WIFI_WIDTH_MHZ = 20
+# The tails of the Wifi signal, on each side of the channel
+WIFI_TAIL_MHZ = 1
 # Free space wanted between the two signals
 GUARD_MHZ = 4
 # Half the width of the radio signal per radio speed, the faster speeds are wider
@@ -78,15 +79,19 @@ def wifi_frequency(channel):
     return 2407 + 5 * channel
 
 
-def conflicts(radio_channel, radio_speed, wifi_channel):
-    """If the radio channel is so close to the Wifi channel that they can disturb each other"""
-    reach = WIFI_HALF_WIDTH_MHZ + GUARD_MHZ + RADIO_HALF_WIDTH_MHZ.get(radio_speed, RADIO_HALF_WIDTH_MHZ[2])
-    return abs(radio_frequency(radio_channel) - wifi_frequency(wifi_channel)) <= reach
+def conflicts(radio_channel, radio_speed, wifi_channel, width=None, center=None):
+    """If the radio channel is so close to the Wifi channel that they can disturb each other. width and center are in
+    MHz, what the deck says of the whole channel: one that is 40 MHz wide reaches further to one side of the Wifi
+    channel than to the other. Without them the channel is taken to be 20 MHz wide."""
+    if not width or not center:
+        width, center = DEFAULT_WIFI_WIDTH_MHZ, wifi_frequency(wifi_channel)
+    reach = width / 2 + WIFI_TAIL_MHZ + GUARD_MHZ + RADIO_HALF_WIDTH_MHZ.get(radio_speed, RADIO_HALF_WIDTH_MHZ[2])
+    return abs(radio_frequency(radio_channel) - center) <= reach
 
 
-def compatible_radio_channels(wifi_channel, radio_speed=DEFAULT_RADIO_SPEED):
-    """The radio channels, within the allowed ones, that work with the Wifi channel"""
-    return [c for c in range(RADIO_CHANNEL_MAX + 1) if not conflicts(c, radio_speed, wifi_channel)]
+def compatible_radio_channels(wifi_channel, radio_speed=DEFAULT_RADIO_SPEED, width=None, center=None):
+    """The radio channels, within the allowed ones, that work with the Wifi channel, see conflicts()"""
+    return [c for c in range(RADIO_CHANNEL_MAX + 1) if not conflicts(c, radio_speed, wifi_channel, width, center)]
 
 
 def compatible_wifi_channels(radio_channel, radio_speed=DEFAULT_RADIO_SPEED, allowed=None):
@@ -135,13 +140,21 @@ def radio_of_uri(uri):
     return (channel, speed) if speed is not None else None
 
 
-def overlap_text(wifi_channel, radio_channel, radio_speed):
+def channel_text(wifi_channel, width=None):
+    """A Wifi channel for the user, with its width when that is more than the usual 20 MHz"""
+    return '%d (%d MHz wide)' % (wifi_channel, width) if width and width > DEFAULT_WIFI_WIDTH_MHZ \
+        else '%d' % wifi_channel
+
+
+def overlap_text(wifi_channel, radio_channel, radio_speed, width=None, center=None):
     """What to do about a Wifi channel that may disturb the radio link, as (headline, advice), None when it does not.
-    The advice is for the radio, as the Wifi channel is the one of the network."""
-    if not conflicts(radio_channel, radio_speed, wifi_channel):
+    The advice is for the radio, as the Wifi channel is the one of the network. For width and center see conflicts().
+    """
+    if not conflicts(radio_channel, radio_speed, wifi_channel, width, center):
         return None
-    working = format_ranges(compatible_radio_channels(wifi_channel, radio_speed)) or 'none'
-    headline = 'Wifi channel %d may disturb the radio link on radio channel %d.' % (wifi_channel, radio_channel)
+    working = format_ranges(compatible_radio_channels(wifi_channel, radio_speed, width, center)) or 'none'
+    headline = 'Wifi channel %s may disturb the radio link on radio channel %d.' % (
+        channel_text(wifi_channel, width), radio_channel)
     advice = 'Use radio channel %s instead (change it in Configure 2.x).' % working
     if radio_speed == 0:
         advice += ' A faster radio speed (1 or 2 Mbit/s) also lowers the risk.'

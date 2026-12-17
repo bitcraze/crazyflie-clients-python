@@ -272,6 +272,20 @@ class ChannelAndClientsTest(unittest.TestCase):
         wifi, _ = make()
         status = wifi.join('QuatroGansos', PASSWORD)
         self.assertEqual((status.channel, status.clients), (8, None))
+        self.assertEqual((status.channel_width, status.center_freq), (20, 2447))
+
+    def test_a_network_that_is_40_mhz_wide_says_so_in_the_scan_and_when_joined(self):
+        wifi, _ = make()
+        guest = [ap for ap in wifi.scan() if ap.ssid == 'Guest'][0]
+        self.assertEqual((guest.channel, guest.channel_width, guest.center_freq), (1, 40, 2422))
+        status = wifi.join('Guest', '')
+        self.assertEqual((status.channel, status.channel_width, status.center_freq), (1, 40, 2422))
+
+    def test_a_width_the_deck_does_not_know_is_none(self):
+        fake = idle_mock()
+        fake.scan.return_value = [AccessPoint(b'Old', -40, 1, WifiAuth.OPEN, bytes(6))]
+        found = CameraWifi(fake).scan()[0]
+        self.assertEqual((found.channel_width, found.center_freq), (None, None))
 
     def test_the_own_network_says_its_channel_and_who_joined(self):
         wifi, fake = make()
@@ -288,10 +302,11 @@ class ChannelAndClientsTest(unittest.TestCase):
     def test_a_firmware_without_them(self):
         wifi, fake = make()
         wifi.create('my-deck', 'password1', 11)
-        del fake.contracts.wifi.values['channel']
-        del fake.contracts.wifi.values['ap_clients']
+        for path in ('channel', 'channel_width', 'center_freq', 'ap_clients'):
+            del fake.contracts.wifi.values[path]
         status = wifi.status()
         self.assertEqual((status.state, status.channel, status.clients), ('got_ip', None, None))
+        self.assertEqual((status.channel_width, status.center_freq), (None, None))
 
 
 class NoAnswerTest(unittest.TestCase):

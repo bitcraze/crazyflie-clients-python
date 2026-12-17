@@ -164,10 +164,13 @@ AP_CHANNEL_MAX = 13
 # for none, and ip, netmask, gateway and dns are text. mode is 'station' or 'access_point', reason says why it
 # failed, and country is the code of the country the deck is set to, '' when it is not known. channel is the Wifi
 # channel the deck is on, and clients the number of devices that have joined its own network, both None when not known
-# (or not on a network, or not running its own).
-WifiStatus = namedtuple('WifiStatus', 'state ssid ip netmask gateway dns mode reason country channel clients',
-                        defaults=('station', '', '', None, None))
-AccessPoint = namedtuple('AccessPoint', 'ssid rssi channel security bssid')
+# (or not on a network, or not running its own). channel_width (20 or 40) and center_freq are the whole channel, in MHz,
+# None when not known.
+WifiStatus = namedtuple('WifiStatus', 'state ssid ip netmask gateway dns mode reason country channel clients '
+                        'channel_width center_freq', defaults=('station', '', '', None, None, None, None))
+# channel_width and center_freq are as in WifiStatus
+AccessPoint = namedtuple('AccessPoint', 'ssid rssi channel security bssid channel_width center_freq',
+                         defaults=(None, None))
 # The address the deck is told to have in a network it joins: all text, the netmask like 255.255.255.0, and the gateway
 # and the DNS server '' for none
 StaticAddress = namedtuple('StaticAddress', 'address netmask gateway dns')
@@ -322,7 +325,9 @@ class CameraWifi:
             raise self._error(e, 'The scan failed')
         except Exception as e:
             raise self._error(e, 'The scan failed')
-        return [AccessPoint(ap.ssid.decode('utf-8', errors='replace'), ap.rssi, ap.channel, int(ap.auth), ap.bssid)
+        # The width and the center are 0 when the deck does not know them
+        return [AccessPoint(ap.ssid.decode('utf-8', errors='replace'), ap.rssi, ap.channel, int(ap.auth), ap.bssid,
+                            ap.channel_width or None, ap.center_freq or None)
                 for ap in found]
 
     def join(self, ssid, password, static=None, timeout=JOIN_TIMEOUT, country=DEFAULT_COUNTRY):
@@ -407,14 +412,17 @@ class CameraWifi:
                 return WifiStatus(_state_name(state), ssid, NO_ADDRESS, NO_ADDRESS, NO_ADDRESS, NO_ADDRESS, mode,
                                   reason, country)
             info = self._wifi.ip_info()
-            channel = self._count(wifi, 'channel') or None      # 0 when idle
+            # 0 when idle, or not known
+            channel = self._count(wifi, 'channel') or None
+            width = self._count(wifi, 'channel_width') or None
+            center = self._count(wifi, 'center_freq') or None
             clients = self._count(wifi, 'ap_clients') if mode == 'access_point' else None
         except Exception as e:
             raise self._error(e, 'Could not read the Wifi of the camera deck')
         address = [str(part) for part in info]
         # The link is up first, and the deck has an address a moment after
         return WifiStatus('connected' if address[0] == NO_ADDRESS else 'got_ip', ssid, *address, mode, reason,
-                          country, channel, clients)
+                          country, channel, clients, width, center)
 
     @staticmethod
     def _count(wifi, path):
