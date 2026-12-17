@@ -339,6 +339,8 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
         self._scan_networks = []
         # Name, channel, security, channel width and center frequency of the network picked from a scan
         self._selected_network = NO_NETWORK
+        # Why the deck is off its network, while that is shown as the hint
+        self._fail_hint = ''
         # What was last sent to the deck, to say what to do next when it has worked
         self._last_setup = None
         # What came of remembering the network in the Crazyflie after the last join: '' for it did not matter,
@@ -772,6 +774,12 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
         except Exception:
             logger.debug('Could not read the Wifi of the camera deck', exc_info=True)
 
+    def show_deck_wifi(self, status):
+        """What the Wifi of the deck does changed, a WifiStatus or None when it is not known. The camera tab reads it
+        now and then, so that a network that is lost while the dialog is open does not stay shown as connected."""
+        if self._link_kind != LinkKind.NONE:
+            self._on_status_read(status, '')
+
     def _on_status_read(self, status, error):
         if status is not None and not self._joining:
             self._show_status(status)
@@ -801,9 +809,15 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
             # The deck keeps trying to join, until it is told to stop
             self.set_status('Not connected, trying again')
             if status.reason and not self._joining:
+                self._fail_hint = status.reason
                 self._set_hint(status.reason)
         else:
             self.set_status('Not Connected')
+        if state != 'failed' and self._fail_hint:
+            # Why it failed is over, unless something else is told by now
+            if self.statusHintLabel.text() == self._fail_hint:
+                self._set_hint('')
+            self._fail_hint = ''
         self.disconnectButton.setVisible(state in ('got_ip', 'connecting', 'connected', 'failed'))
         self._fit_size()
 

@@ -55,8 +55,9 @@ COLOR_NEUTRAL = '#9A9A9A'
 LEVEL_COLORS = {'good': COLOR_GOOD, 'medium': COLOR_MEDIUM, 'bad': COLOR_BAD, 'neutral': COLOR_NEUTRAL}
 
 # The kinds of connection status, by the icon they get: 'info' is a step not taken yet, 'warn' something to do,
-# 'ok' ready. kind is one of them, text what the status says, the network or the step.
-ConnectionStatus = namedtuple('ConnectionStatus', 'kind text')
+# 'ok' ready. kind is one of them, text what the status says, the network or the step, and advice what to do about a
+# 'warn', for the details.
+ConnectionStatus = namedtuple('ConnectionStatus', 'kind text advice', defaults=('',))
 # How the video does, while it streams: level is a key of LEVEL_COLORS, text what it says
 VideoStatus = namedtuple('VideoStatus', 'level text')
 
@@ -213,7 +214,7 @@ def _video_html(stalled, summary):
 
 def _connection_html(connection, network, own_network, dbm, clients, pc_on_network):
     """The headline of the details while the video does not stream: the connection, and what to do next"""
-    kind, text = connection
+    kind, text, advice = connection
     if kind == 'ok':
         if own_network:
             headline = 'Camera deck network "%s"' % network if network else 'Camera deck network'
@@ -236,8 +237,8 @@ def _connection_html(connection, network, own_network, dbm, clients, pc_on_netwo
             more += PRESS_STREAM_TEXT
         return '<p><b>%s</b></p><p>%s</p>' % (escape(headline), escape(more))
     html = '<p><b>%s</b></p>' % escape(text)
-    if kind == 'warn':
-        html += '<p>Check the network name and the password in Wifi Camera Settings.</p>'
+    if advice:
+        html += '<p>%s</p>' % escape(advice)
     return html
 
 
@@ -247,7 +248,8 @@ _SAME = object()
 def details_html(connection, streaming, stalled=False, summary=None, network=None, dbm=None, own_network=False,
                  channel=None, clients=None, address=None, radio_overlap=None, recent=_SAME, pc_on_network=True):
     """The details that open from the status, as rich text: a radio conflict first, as it is about the Crazyflie, then
-    the headline that says the same as the status with why and what helps, then the numbers.
+    the headline that says the same as the status with why and what helps, then the numbers. While the video streams the
+    headline is about the video, unless the deck is off the network, which is why the video stopped.
 
     connection is the ConnectionStatus, summary the Summary of the stream (None until there is one), network the
     name of the network of the deck, dbm the signal of the network it joined, own_network whether it is the deck's
@@ -258,7 +260,7 @@ def details_html(connection, streaming, stalled=False, summary=None, network=Non
     parts = []
     if radio_overlap is not None:
         parts.append(_conflict_html(radio_overlap))
-    if streaming:
+    if streaming and connection.kind != 'warn':
         parts.append(_video_html(stalled, summary if recent is _SAME else recent))
     elif connection.kind != 'info' or radio_overlap is None:
         parts.append(_connection_html(connection, network, own_network, dbm, clients, pc_on_network))

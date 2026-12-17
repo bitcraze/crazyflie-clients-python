@@ -207,7 +207,7 @@ class CameraStreamController(QObject):
         stats = stream.stats()
         self.statsChanged.emit(stats.fps, stats.lost)
         if self._state == 'waiting' and time.time() - self._wait_start > WAIT_SECONDS:
-            # The deck can say that it is on the network and still not be there, as it does not tell when it is lost
+            # The deck tells when it loses the network, but not at once, and the video can be stopped on the way
             self._fail(self._token, NO_ANSWER_MESSAGE)
             return
         if self._state == 'streaming' and time.time() - self._last_frame_time > STALL_SECONDS:

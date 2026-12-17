@@ -18,7 +18,7 @@ from cfclient.utils import camera_wifi  # noqa: E402
 if not camera_wifi.WIFI_API_AVAILABLE:
     raise unittest.SkipTest('cflib without cf.wifi')
 
-from cflib.crazyflie.wifi import WifiState  # noqa: E402
+from cflib.crazyflie.wifi import WifiFailReason, WifiState  # noqa: E402
 
 from cfclient.ui.dialogs.wifi_dialog import WifiCameraDialog, manual_address_problem, networks_from_scan  # noqa: E402
 from cfclient.utils.camera_deck_fake import FakeWifi  # noqa: E402
@@ -486,6 +486,26 @@ class DeckChannelTest(unittest.TestCase):
         dialog._read_status()
         self.assertTrue(wait_for(lambda: dialog._deck_wifi_channel[0] is None))
         self.assertFalse(dialog.statusChannelLabel.text())
+
+
+class LostNetworkTest(unittest.TestCase):
+    def test_a_network_that_is_lost_while_the_dialog_is_open_is_shown(self):
+        dialog = ScanButtonTest.dialog(self, scan_seconds=0.02, join_seconds=0.02)
+        dialog.show()
+        wifi = CameraWifi(self.fake, self.fake.contracts)
+        dialog.show_deck_wifi(wifi.join('QuatroGansos', FakeWifi.PASSWORD))
+        self.assertEqual(dialog.statusLabel.text(), 'Connected to QuatroGansos')
+        self.fake.lose_network()
+        dialog.show_deck_wifi(wifi.status())
+        self.assertEqual(dialog.statusLabel.text(), 'Not connected, trying again')
+        self.assertIn('lost the network', dialog.statusHintLabel.text())
+        # The deck tries again, and the password may have been changed by then
+        self.fake.lose_network(WifiFailReason.AUTHENTICATION_FAILED)
+        dialog.show_deck_wifi(wifi.status())
+        self.assertIn('did not accept the password', dialog.statusHintLabel.text())
+        dialog.show_deck_wifi(wifi.join('QuatroGansos', FakeWifi.PASSWORD))
+        self.assertEqual(dialog.statusLabel.text(), 'Connected to QuatroGansos')
+        self.assertEqual(dialog.statusHintLabel.text(), '')
 
 
 class ScanOnNetworkTest(unittest.TestCase):

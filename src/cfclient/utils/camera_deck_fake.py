@@ -713,6 +713,12 @@ class FakeWifi:
         self._has_address = False
         self._access_point = False
 
+    def lose_network(self, reason=WifiFailReason.LOST):
+        """The network goes away. The deck keeps trying to join it, and reason becomes AP_NOT_FOUND after a while."""
+        self.contracts.wifi.values.update(channel=0, channel_width=0, center_freq=0, fail_reason=int(reason))
+        self._state = WifiState.FAILED
+        self._has_address = False
+
     def set_country(self, code):
         self.contracts.wifi.set('country', code, ValueType.STRING)
 

@@ -284,6 +284,10 @@ class MainUI(QtWidgets.QMainWindow, main_window_class):
             request = getattr(tab_toolbox, 'wifiSettingsRequested', None)
             if request is not None:
                 request.connect(self._show_wifi_camera_dialog)
+            # and the tab follows what the Wifi of the deck does, which the dialog shows too
+            changed = getattr(tab_toolbox, 'deckWifiChanged', None)
+            if changed is not None:
+                changed.connect(self._wifi_camera_dialog.show_deck_wifi)
 
         # References to all the device sub-menus in the "Input device" menu
         self._all_role_menus = ()

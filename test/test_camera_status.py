@@ -81,15 +81,16 @@ class JoiningTest(unittest.TestCase):
 
 
 def tab(status=None, deck_connected=False, mode=WifiMode.JOIN, network=None, pc_on_network=True,
-        crazyflie=True, own_network=None, clients=None):
+        crazyflie=True, own_network=None, clients=None, lost=False):
     return SimpleNamespace(_isConnected=crazyflie, _wifi_mode=mode, _deck_wifi=status,
                            _deck_connected=deck_connected, _network=network, _own_network=own_network,
-                           _pc_on_network=pc_on_network, _deck_channel_and_clients=lambda: (6, clients))
+                           _pc_on_network=pc_on_network, _deck_channel_and_clients=lambda: (6, clients),
+                           _network_lost=lost)
 
 
 def text(**kwargs):
     """The connection part of the status, as (kind, text)"""
-    return tuple(tab_module.WifiCameraTab._camera_status(tab(**kwargs)))
+    return tuple(tab_module.WifiCameraTab._camera_status(tab(**kwargs))[:2])
 
 
 def status(state, ssid='QuatroGansos', ip='0.0.0.0'):
@@ -111,6 +112,10 @@ class StatusTextTest(unittest.TestCase):
 
     def test_a_deck_that_could_not_join_is_something_to_do(self):
         self.assertEqual(text(status=status('failed')), ('warn', 'Camera deck could not join "QuatroGansos"'))
+
+    def test_a_deck_that_lost_its_network_is_not_one_that_could_not_join(self):
+        self.assertEqual(text(status=status('failed'), lost=True),
+                         ('warn', 'Camera deck lost "QuatroGansos", reconnecting...'))
 
     def test_a_deck_on_a_network_is_the_network(self):
         self.assertEqual(text(status=status('got_ip', ip='192.168.68.126'), deck_connected=True,
@@ -147,7 +152,7 @@ class StreamButtonTest(unittest.TestCase):
     def button(self, deck_connected, pc_on_network, streaming=False, state='stopped', crazyflie=True):
         button = mock.Mock()
         fake = SimpleNamespace(streamButton=button, _deck_connected=deck_connected, _pc_on_network=pc_on_network,
-                               _isConnected=crazyflie, _streaming=streaming,
+                               _isConnected=crazyflie, _streaming=streaming, _network_lost=False,
                                _stream_controller=mock.Mock(**{'state.return_value': state}))
         tab_module.WifiCameraTab._update_stream_button(fake)
         tip = button.setToolTip.call_args.args[0] if button.setToolTip.called else ''

@@ -116,6 +116,11 @@ WIFI_DIALOG_NAME = 'Wifi Camera Settings'
 # The least width of the message in the video area, in pixels, so that a long one wraps in lines that read well
 HINT_MIN_WIDTH = 340
 WIFI_SETUP_HINT = 'To set up Wifi, connect to the Crazyflie over USB first.'
+# Why, such as a password that is not accepted, is told in the dialog, where it can be changed
+JOIN_FAILED_ADVICE = 'Open %s to see why.' % WIFI_DIALOG_NAME
+# The deck lost the network it was on. It keeps trying to join it again, so there is nothing to set up.
+NETWORK_LOST_TEXT = 'The camera deck lost the network%s. It keeps trying to connect again.'
+NETWORK_LOST_ADVICE = 'Move the Crazyflie closer to the router, and check that the network is still on.'
 
 # What the Wifi row of the checklist says for each way of connecting. Only the deck is checked: whether this computer
 # can reach it is not known for certain until the video comes, as a router can connect two networks, so for the
@@ -248,6 +253,8 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
     connectionLostSignal = pyqtSignal(str, str)
     # The user asked for the Wifi dialog of the camera deck, from a link in a message
     wifiSettingsRequested = pyqtSignal()
+    # What the Wifi of the deck is doing changed, a WifiStatus or None when it is not known
+    deckWifiChanged = pyqtSignal(object)
 
     LOG_NAME_CAN_FLY = 'sys.canfly'
     LOG_NAME_SUPERVISOR_INFO = 'supervisor.info'
@@ -299,6 +306,9 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
         self._wifi_mode = WifiMode.JOIN
         self._network = None
         self._deck_wifi = None      # what the deck says its Wifi is doing (a WifiStatus), None when it does not say
+        self._network_lost = False  # the deck was on a network, lost it, and has not found it again
+        self._lost_wifi = None      # what the deck said last before that, for the channel it was on
+        self._stream_address = None
         self._signal_dbm = None
         self._streaming = False
         # The radio channel and speed the Crazyflie is flown on: the ones of the link over radio, and over USB the ones
@@ -469,7 +479,11 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
         if self._stream_controller.state() in ('waiting', 'streaming', 'stalled'):
             self._stream_controller.stop()
         else:
-            self._stream_controller.start(self._deck_address())
+            self._start_stream()
+
+    def _start_stream(self):
+        self._stream_address = self._deck_address()
+        self._stream_controller.start(self._stream_address)
 
     def _deck_address(self):
         """Where to get the video from: the address that the deck of the connected Crazyflie says it has on the
@@ -524,6 +538,11 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
             self._update_stream_button()
             if state == 'error':
                 self._show_deck_wifi()
+                if self._network_lost:
+                    # Why no video came is known, and it is over when the deck is on the network again
+                    self._stream_error = ''
+                    self._update_camera_status()
+                    return
                 if not self._pc_on_network:
                     # The likely reason when no video came: this computer cannot reach the deck's network
                     first = STREAM_NO_VIDEO_MESSAGE if message == NO_ANSWER_MESSAGE else message
@@ -801,6 +820,8 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
             return
         if not self._deck_connected and not self._isConnected:
             reason = STREAM_NOT_CONNECTED_TIP
+        elif self._network_lost:
+            reason = self._network_lost_text()
         elif not self._deck_connected:
             reason = 'The camera deck is not on a Wifi network. Set it up in "Wifi Camera Settings".'
         else:
@@ -816,8 +837,22 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
 
     def _deck_wifi_changed(self, status):
         """The deck told what its Wifi is doing, or None when it could not be read"""
+        # The deck says that the network is lost until it has failed to join it again, and then why that failed. For the
+        # user it is the same loss until the deck is on the network again, or is told to do something else.
+        lost = status is not None and status.state == 'failed' and (status.lost or self._network_lost)
+        if not lost:
+            self._lost_wifi = None
+        elif not self._network_lost:
+            self._lost_wifi = self._deck_wifi
+        self._network_lost = lost
         self._deck_wifi = status
         self._show_deck_wifi()
+        if self._stalled:
+            self._video.set_overlay(self._stalled_text(STALLED_MESSAGE))
+            # The stream goes on by itself when the deck is back, unless the network gave it another address
+            if self._deck_address() not in (None, self._stream_address):
+                self._start_stream()
+        self.deckWifiChanged.emit(status)
 
     def _show_deck_wifi(self):
         """Show the Wifi of the deck in the status. The computer is on the network when it has an address in it.
@@ -844,8 +879,12 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
             name = ' "%s"' % status.ssid if status.ssid else ''
             if status.state in ('connecting', 'connected'):
                 return ConnectionStatus('info', 'Camera deck is joining%s...' % (name or ' a network'))
+            if self._network_lost:
+                return ConnectionStatus('warn', 'Camera deck lost%s, reconnecting...' % (name or ' the network'),
+                                        NETWORK_LOST_ADVICE)
             if status.state == 'failed':
-                return ConnectionStatus('warn', 'Camera deck could not join%s' % (name or ' the network'))
+                return ConnectionStatus('warn', 'Camera deck could not join%s' % (name or ' the network'),
+                                        JOIN_FAILED_ADVICE)
             return ConnectionStatus('info', 'Camera deck is not on Wifi')
         if not self._deck_connected and not self._isConnected:
             return ConnectionStatus('info', 'Connect a Crazyflie')
@@ -894,6 +933,8 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
                 hint = '%s<p>%s</p>' % (warning_html(self._network_advice()), hint)
         elif no_crazyflie:
             hint = NOT_CONNECTED_HINT
+        elif self._network_lost:
+            hint = '%s %s' % (self._network_lost_text(), NETWORK_LOST_ADVICE)
         else:
             hint = WIFI_SETUP_HINT
         self._set_placeholder_hint(hint)
@@ -922,7 +963,8 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
             self.signalBarsLabel.setPixmap(bars_pixmap(bars, COLOR_MEDIUM if weak else theme_icon_colors(self)[0]))
             self.signalBarsLabel.setToolTip('Wifi signal: %s (%d dBm). Click for details.' % (signal_word(dbm), dbm))
 
-        self.videoStatusBox.setVisible(self._streaming)
+        # A network that is lost says enough about the video, and there is no room for both
+        self.videoStatusBox.setVisible(self._streaming and not self._network_lost)
         if self._streaming:
             video = video_status(self._stalled, self._health.summary(RECENT_SECONDS), self._fps)
             self.videoStatusDotLabel.setPixmap(dot_pixmap(LEVEL_COLORS[video.level]))
@@ -966,11 +1008,11 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
 
     def _radio_overlap(self):
         """(headline, advice) when the Wifi channel of the deck may disturb the radio link to the Crazyflie, None when
-        it does not or that is not known"""
-        channel, _ = self._deck_channel_and_clients()
-        if self._radio is None or channel is None:
+        it does not or that is not known. A network that is lost still counts, as the radio can be why."""
+        status = self._lost_wifi if self._network_lost else self._deck_wifi
+        if self._radio is None or status is None or status.state != 'got_ip' or status.channel is None:
             return None
-        return channels.overlap_text(channel, *self._radio, self._deck_wifi.channel_width, self._deck_wifi.center_freq)
+        return channels.overlap_text(status.channel, *self._radio, status.channel_width, status.center_freq)
 
     def _details(self):
         own_network = self._wifi_mode == WifiMode.CREATE
@@ -1009,8 +1051,14 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
                 self._health.add(time.monotonic(), counters, stats)
         self._update_signal()
 
+    def _network_lost_text(self):
+        name = self._deck_wifi.ssid if self._deck_wifi is not None else ''
+        return NETWORK_LOST_TEXT % (' "%s"' % name if name else '')
+
     def _stalled_text(self, message):
         """The message for a video that stopped coming, with why when that is known"""
+        if self._network_lost:
+            return self._network_lost_text()
         summary = self._health.summary()
         if summary is not None and summary.cause is not None:
             return '%s. %s' % (message or STALLED_MESSAGE, CAUSES[summary.cause][1])

@@ -13,7 +13,7 @@ if not camera_wifi.WIFI_API_AVAILABLE:
     raise unittest.SkipTest('cflib without cf.wifi')
 
 from cflib.crazyflie.apiservice import ApiserviceErrorCode, EndpointError  # noqa: E402
-from cflib.crazyflie.wifi import AccessPoint, WifiAuth, WifiState  # noqa: E402
+from cflib.crazyflie.wifi import AccessPoint, WifiAuth, WifiFailReason, WifiState  # noqa: E402
 
 from cfclient.utils.camera_deck_fake import FakeWifi  # noqa: E402
 from cfclient.utils.camera_wifi import (AP_ADDRESS, CameraWifi, StaticAddress, access_point, station,  # noqa: E402
@@ -307,6 +307,22 @@ class ChannelAndClientsTest(unittest.TestCase):
         status = wifi.status()
         self.assertEqual((status.state, status.channel, status.clients), ('got_ip', None, None))
         self.assertEqual((status.channel_width, status.center_freq), (None, None))
+
+
+class LostNetworkTest(unittest.TestCase):
+    def test_a_lost_network_is_told_apart_from_a_failed_join(self):
+        wifi, fake = make()
+        wifi.join('QuatroGansos', PASSWORD)
+        self.assertFalse(wifi.status().lost)
+        fake.lose_network()
+        status = wifi.status()
+        self.assertEqual((status.state, status.lost, status.ssid), ('failed', True, 'QuatroGansos'))
+        self.assertIn('lost the network', status.reason)
+        # The deck could not find it again: the same loss, but the deck now says this instead
+        fake.lose_network(WifiFailReason.AP_NOT_FOUND)
+        status = wifi.status()
+        self.assertEqual((status.state, status.lost), ('failed', False))
+        self.assertIn('not found', status.reason)
 
 
 class NoAnswerTest(unittest.TestCase):

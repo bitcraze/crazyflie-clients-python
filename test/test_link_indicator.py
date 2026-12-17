@@ -187,8 +187,8 @@ class TabTest(unittest.TestCase):
         self.stats = StreamStats(frames, lost, 0.0, 0, frames * 40, lost * 3)
         self.tab._link_read(counters, rssi)
 
-    def joined(self, channel=1, pc_on_network=True, width=None, center=None):
-        status = camera_wifi.WifiStatus('got_ip', 'Bitcraze', '192.168.5.17', '255.255.255.0', '192.168.5.1',
+    def joined(self, channel=1, pc_on_network=True, width=None, center=None, ip='192.168.5.17'):
+        status = camera_wifi.WifiStatus('got_ip', 'Bitcraze', ip, '255.255.255.0', '192.168.5.1',
                                         '192.168.5.1', 'station', '', 'SE', channel, None, width, center)
         with mock.patch.object(tab_module, '_computer_is_on_network_of', lambda ip: pc_on_network):
             self.tab._deck_wifi_changed(status)
@@ -354,6 +354,100 @@ class TabTest(unittest.TestCase):
         self.assertIn('Join "my-deck" on this computer', self.popup_text())
         self.own_network(1)
         self.assertEqual(tab.connectionStatusLabel.text(), 'my-deck \u00b7 1 device')
+
+    def failed(self, lost, reason=''):
+        self.tab._deck_wifi_changed(camera_wifi.WifiStatus(
+            'failed', 'Bitcraze', '0.0.0.0', '0.0.0.0', '0.0.0.0', '0.0.0.0', 'station', reason, 'SE', lost=lost))
+
+    def test_a_lost_network_is_said_until_the_deck_is_back_on_it(self):
+        tab = self.tab
+        tab.connected('radio://0/30/2M/E7E7E7E7E7')
+        self.joined()
+        # The deck says that it is lost, and some seconds later that it does not find the network
+        for lost in (True, False):
+            self.failed(lost)
+            self.assertEqual(tab.connectionStatusLabel.text(), 'Camera deck lost "Bitcraze", reconnecting...')
+            self.assertIn('lost the network "Bitcraze"', tab.videoPlaceholderHintLabel.text())
+            self.assertFalse(tab.streamButton.isEnabled())
+            self.assertIn('lost the network', tab.streamButton.toolTip())
+            html = self.popup_text()
+            self.assertIn('closer to the router', html)
+            self.assertNotIn('password', html)
+        self.joined()
+        self.assertEqual(tab.connectionStatusLabel.text(), 'Bitcraze')
+        self.assertNotIn('lost', tab.videoPlaceholderHintLabel.text())
+        self.assertTrue(tab.streamButton.isEnabled())
+
+    def test_a_join_that_failed_is_not_a_lost_network(self):
+        self.tab.connected('usb://0')
+        self.failed(False)
+        self.assertEqual(self.tab.connectionStatusLabel.text(), 'Camera deck could not join "Bitcraze"')
+        self.assertIn('Open Wifi Camera Settings to see why', self.popup_text())
+
+    def test_a_video_that_stops_as_the_network_is_lost_says_so(self):
+        tab = self.tab
+        tab.connected('radio://0/30/2M/E7E7E7E7E7')
+        self.joined()
+        tab._stream_state_changed('streaming', '')
+        tab._stream_state_changed('stalled', 'No video from the camera deck')
+        self.assertEqual(tab._video._overlay, 'No video from the camera deck')
+        self.assertFalse(tab.videoStatusBox.isHidden())
+        self.failed(True)
+        self.assertIn('lost the network "Bitcraze"', tab._video._overlay)
+        self.assertTrue(tab.videoStatusBox.isHidden())
+        html = self.popup_text()
+        self.assertIn('Camera deck lost "Bitcraze"', html)
+        self.assertNotIn('No video has come', html)
+        # The other way around: the loss is told before the video is found to have stalled
+        tab._stream_state_changed('streaming', '')
+        self.failed(True)
+        tab._stream_state_changed('stalled', 'No video from the camera deck')
+        self.assertIn('lost the network "Bitcraze"', tab._video._overlay)
+        self.joined()
+        self.assertFalse(tab.videoStatusBox.isHidden())
+        self.assertEqual(tab._video._overlay, 'No video from the camera deck')
+        tab._stream_state_changed('streaming', '')
+        self.assertEqual(tab._video._overlay, '')
+
+    def test_the_video_is_asked_for_again_when_the_deck_comes_back_with_another_address(self):
+        tab = self.tab
+        tab.connected('radio://0/30/2M/E7E7E7E7E7')
+        self.joined()
+        with mock.patch.object(tab._stream_controller, 'start') as start:
+            tab._on_stream_clicked()
+            start.assert_called_once_with('192.168.5.17')
+            tab._stream_state_changed('streaming', '')
+            tab._stream_state_changed('stalled', 'No video from the camera deck')
+            self.failed(True)
+            self.joined()
+            start.assert_called_once()      # the stream goes on by itself
+            self.failed(True)
+            self.joined(ip='192.168.5.18')
+            self.assertEqual(start.call_args.args, ('192.168.5.18',))
+
+    def test_the_radio_conflict_stays_while_the_network_is_lost(self):
+        tab = self.tab
+        tab.connected('radio://0/80/2M/E7E7E7E7E7')
+        self.joined(13)
+        for lost in (True, False):
+            self.failed(lost)
+            self.assertFalse(tab.radioConflictChip.isHidden())
+        self.joined(1)
+        self.assertTrue(tab.radioConflictChip.isHidden())
+        self.failed(True)
+        self.assertTrue(tab.radioConflictChip.isHidden())
+
+    def test_a_video_that_was_waited_for_in_vain_as_the_network_is_lost(self):
+        tab = self.tab
+        tab.connected('radio://0/30/2M/E7E7E7E7E7')
+        self.joined()
+        tab._stream_state_changed('waiting', '')
+        self.failed(True)
+        tab._stream_state_changed('error', tab_module.NO_ANSWER_MESSAGE)
+        self.assertIn('lost the network "Bitcraze"', tab.videoPlaceholderHintLabel.text())
+        self.assertNotIn('This computer', tab.videoPlaceholderHintLabel.text())
+        self.joined()
+        self.assertEqual(tab.videoPlaceholderHintLabel.text(), 'Press "Stream" to start video feed.')
 
     def test_a_wifi_channel_that_may_disturb_the_radio_link_has_its_own_part(self):
         tab = self.tab

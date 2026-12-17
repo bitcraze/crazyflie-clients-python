@@ -94,6 +94,7 @@ FAIL_MESSAGES = {
     'AUTHENTICATION_FAILED': 'The network did not accept the password.',
     'AP_START_FAILED': 'The camera deck could not start its network. Try another channel.',
     'OTHER': 'The camera deck could not join the network.',
+    'LOST': 'The camera deck lost the network. Is it still in range, and switched on?',
 }
 NO_ADDRESS_MESSAGE = ('The camera deck joined the network but did not get an address in time. Does the network have '
                       'a DHCP server?')
@@ -165,9 +166,11 @@ AP_CHANNEL_MAX = 13
 # failed, and country is the code of the country the deck is set to, '' when it is not known. channel is the Wifi
 # channel the deck is on, and clients the number of devices that have joined its own network, both None when not known
 # (or not on a network, or not running its own). channel_width (20 or 40) and center_freq are the whole channel, in MHz,
-# None when not known.
+# None when not known. lost is whether the deck failed because it lost a network it had joined: the deck says so for
+# some seconds, and after that why it cannot join it again.
 WifiStatus = namedtuple('WifiStatus', 'state ssid ip netmask gateway dns mode reason country channel clients '
-                        'channel_width center_freq', defaults=('station', '', '', None, None, None, None))
+                        'channel_width center_freq lost',
+                        defaults=('station', '', '', None, None, None, None, False))
 # channel_width and center_freq are as in WifiStatus
 AccessPoint = namedtuple('AccessPoint', 'ssid rssi channel security bssid channel_width center_freq',
                          defaults=(None, None))
@@ -405,12 +408,14 @@ class CameraWifi:
             ssid = self._ssid(wifi)
             country = self._country()
             mode = 'access_point' if wifi is not None and wifi.get('mode') == MODE_ACCESS_POINT else 'station'
-            reason = ''
+            reason, lost = '', False
             if state == getattr(WifiState, 'FAILED', None) and wifi is not None:
-                reason = _fail_message(_fail_reason(wifi.get('fail_reason')))
+                fail_reason = _fail_reason(wifi.get('fail_reason'))
+                reason = _fail_message(fail_reason)
+                lost = getattr(fail_reason, 'name', '') == 'LOST'
             if state != getattr(WifiState, 'CONNECTED', None):
                 return WifiStatus(_state_name(state), ssid, NO_ADDRESS, NO_ADDRESS, NO_ADDRESS, NO_ADDRESS, mode,
-                                  reason, country)
+                                  reason, country, lost=lost)
             info = self._wifi.ip_info()
             # 0 when idle, or not known
             channel = self._count(wifi, 'channel') or None
