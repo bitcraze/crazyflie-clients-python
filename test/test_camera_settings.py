@@ -89,16 +89,15 @@ class SkipAndBinningRowsTest(unittest.TestCase):
     def framing(self, sent):
         return [value for name, value in sent if name == 'framing'][-1]
 
-    def test_on_a_deck_with_contract_0_2_binning_and_skipping_of_rows_exclude_each_other(self):
+    def test_binning_and_skipping_of_rows_exclude_each_other(self):
         panel, _ = panel_with_signals()
-        panel.set_binning_excludes_rows(True)
         panel._controls['binning_x'].set_current_index(1)
         self.assertFalse(enabled(panel, 'skip_x'))
         self.assertFalse(enabled(panel, 'skip_y'))
         panel._controls['binning_x'].set_current_index(0)
         panel._controls['skip_y'].set_current_index(1)
         self.assertFalse(enabled(panel, 'binning_x'))
-        panel.set_binning_excludes_rows(False)
+        panel._controls['skip_y'].set_current_index(0)
         self.assertTrue(enabled(panel, 'binning_x'))
 
     def test_the_factors_are_sent_with_the_crop_window_and_the_scale(self):
@@ -132,7 +131,6 @@ class SkipAndBinningRowsTest(unittest.TestCase):
         self.assertTrue(enabled(panel, 'skip_x') and enabled(panel, 'binning_x'))
         panel._controls['binning_x'].set_current_index(1)
         self.assertFalse(enabled(panel, 'skip_x'))
-        self.assertTrue(enabled(panel, 'skip_y'))
         panel._controls['binning_x'].set_current_index(0)
         panel._controls['skip_x'].set_current_index(1)
         self.assertFalse(enabled(panel, 'binning_x'))

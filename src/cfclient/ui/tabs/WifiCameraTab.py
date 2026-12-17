@@ -49,7 +49,7 @@ import cfclient
 from cflib.crazyflie.log import LogConfig
 
 from cfclient.utils import radio_wifi_channels as channels
-from cfclient.utils.camera_deck import binning_excludes_rows, output_size
+from cfclient.utils.camera_deck import output_size
 from cfclient.utils.stream_health import CAUSES, RECENT_SECONDS, StreamHealth, signal_quality
 from cfclient.utils.config import Config
 from cfclient.utils.input import JoystickReader
@@ -1032,8 +1032,6 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
 
         # The settings are sent to the camera deck and read from it by a thread of the controller
         self._deck_controller = CameraDeckController(self)
-        self._deck_controller.contractVersionRead.connect(
-            lambda version: self._camera_panel.set_binning_excludes_rows(binning_excludes_rows(version)))
         self._deck_controller.settingsRead.connect(self._camera_settings_read)
         self._deck_controller.settingApplied.connect(self._camera_setting_applied)
         self._deck_controller.settingFailed.connect(self._camera_setting_failed)

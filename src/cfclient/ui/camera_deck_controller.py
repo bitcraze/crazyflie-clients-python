@@ -88,8 +88,6 @@ class CameraDeckController(QObject):
     availabilityChanged = pyqtSignal(bool)
     # What the deck has when it was found: the values (a dict) and the names of the settings it does not have
     settingsRead = pyqtSignal(object, object)
-    # The version of the camera contract of the deck that was found, (major, minor), sent before settingsRead
-    contractVersionRead = pyqtSignal(object)
     # A change was made, with the value the deck has afterwards, which can be a little different
     settingApplied = pyqtSignal(str, object)
     # A change was not made: the name, a message for the user, and the value the deck still has (None if unknown)
@@ -324,7 +322,6 @@ class CameraDeckController(QObject):
             logger.warning('Could not read %s: %s', name, error)
         self._deck = deck
         self._next_poll = self._next_full_poll = time.monotonic() + FRAME_RATE_INTERVAL
-        self.contractVersionRead.emit(deck.contract_version)
         self.settingsRead.emit(values, unavailable)
         self.availabilityChanged.emit(True)
         self._read_store_status()

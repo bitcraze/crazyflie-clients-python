@@ -529,8 +529,6 @@ class CameraSettingsPanel(QWidget):
         self._locked = False
         self._lock_tip = ''
         self._store_busy = False
-        # Whether binning refuses skipping of rows too, as on firmware with camera contract 0.2
-        self._binning_excludes_rows = False
         self._store_buttons = []
         self._store_label = None
 
@@ -597,12 +595,6 @@ class CameraSettingsPanel(QWidget):
         window = selection_to_crop(rect, picture_size, crop, self._current_steps())
         if window != crop and self._apply_crop is not None:
             self._apply_crop(window)
-
-    def set_binning_excludes_rows(self, excludes):
-        """Whether the deck refuses binning with skipping of rows, and not only of columns"""
-        self._binning_excludes_rows = excludes
-        for refresh in self._refreshers:
-            refresh()
 
     def set_unavailable(self, names):
         """Grey out the settings the camera deck does not have. The rest are available."""
@@ -820,16 +812,14 @@ class CameraSettingsPanel(QWidget):
         def update_exclusive():
             skip, binning = factors()
             binned = binning[0] == 2
-            rows_too = self._binning_excludes_rows
-            skipped = skip[0] > 1 or (rows_too and skip[1] > 1)
+            skipped = skip[0] > 1 or skip[1] > 1
             _set_row_enabled(skip_x_row, not binned)
-            _set_row_enabled(skip_y_row, not (binned and rows_too))
+            _set_row_enabled(skip_y_row, not binned)
             _set_row_enabled(bin_x_row, not skipped)
             if not self._locked:
                 _set_row_tooltip(skip_x_row, 'Not together with binning' if binned else '')
-                _set_row_tooltip(skip_y_row, 'Not together with binning' if binned and rows_too else '')
-                _set_row_tooltip(bin_x_row, ('Not together with skipping of columns or rows' if rows_too
-                                             else 'Not together with skipping of columns') if skipped else '')
+                _set_row_tooltip(skip_y_row, 'Not together with binning' if binned else '')
+                _set_row_tooltip(bin_x_row, 'Not together with skipping of columns or rows' if skipped else '')
 
         for name, text in (('mirror', 'Mirror'), ('flip', 'Flip')):
             control = self._segmented(name, ['Off', 'On'], [False, True])

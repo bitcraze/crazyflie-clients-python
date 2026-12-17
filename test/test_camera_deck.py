@@ -38,7 +38,8 @@ class FramingTest(unittest.TestCase):
             (default._replace(scale=(4, 4)), 'multiples of 64x32'),  # 720 is not a multiple of 32
             (default._replace(scale=(5, 5)), 'scale'),
             (default._replace(binning=(2, 2)), 'binning'),
-            (default._replace(skip=(2, 1), binning=(2, 1)), 'binning x 2 needs skip x 1'),
+            (default._replace(skip=(2, 1), binning=(2, 1)), 'binning x 2 needs skip x and y 1'),
+            (default._replace(skip=(1, 2), binning=(2, 1)), 'binning x 2 needs skip x and y 1'),
         ):
             self.assertIn(text, check_framing(framing) or '', msg=framing)
 
@@ -60,7 +61,7 @@ class FramingTest(unittest.TestCase):
                 ((3, 1), (1, 1), 1280, 720, False),         # 1280 is not a multiple of 48
                 ((1, 3), (1, 1), 1280, 720, True),          # 720 is a multiple of 24
                 ((1, 4), (1, 1), 1280, 720, False),         # but not of 32
-                ((1, 2), (2, 1), 1280, 720, True),
+                ((1, 1), (2, 1), 1280, 720, True),
                 ((1, 1), (2, 1), 1264, 720, False)):        # 1264 is not a multiple of 32
             framing = CameraFraming((0, 0, width, height), skip, binning, (1, 1))
             self.assertEqual(check_framing(framing) is None, ok, msg=framing)
@@ -158,12 +159,15 @@ class SettingsTest(unittest.TestCase):
 class SetFramingTest(unittest.TestCase):
     def test_skip_and_binning_are_set_and_the_rest_stays(self):
         deck = fake_deck(FakeCameraEndpoint())
-        deck.set_framing(crop=(0, 0, 1280, 704), scale=1, skip=(1, 2), binning=(2, 1))
+        deck.set_framing(crop=(0, 0, 1280, 704), scale=1, skip=(1, 2), binning=(1, 1))
         got = deck.get('framing')
-        self.assertEqual((got.skip, got.binning, got.scale), ((1, 2), (2, 1), (1, 1)))
+        self.assertEqual((got.skip, got.binning, got.scale), ((1, 2), (1, 1), (1, 1)))
+        deck.set_framing(skip=(1, 1), binning=(2, 1))
+        got = deck.get('framing')
+        self.assertEqual((got.skip, got.binning, got.scale), ((1, 1), (2, 1), (1, 1)))
         deck.set_framing(scale=2)
         got = deck.get('framing')
-        self.assertEqual((got.skip, got.binning, got.scale), ((1, 2), (2, 1), (2, 2)))
+        self.assertEqual((got.skip, got.binning, got.scale), ((1, 1), (2, 1), (2, 2)))
 
     def test_what_does_not_fit_is_refused(self):
         deck = fake_deck(FakeCameraEndpoint())
@@ -406,53 +410,18 @@ class FindTest(unittest.TestCase):
         self.assertEqual([step[1] for step in script.steps], ['camera.color'])
 
 
-class ContractVersionTest(unittest.TestCase):
-    """Firmware faf07c5 and later has camera contract 0.2, which cflib ad51426 does not look for: the client finds
-    it itself, and follows its framing rule (binning refuses skipping of rows too)"""
+class BinningTest(unittest.TestCase):
+    """Binning refuses skipping of columns and of rows"""
 
     binned_and_rows_skipped = CameraFraming(Rect(0, 0, 1280, 704), Factor(1, 2), Factor(2, 1), Factor(1, 1))
 
-    def test_a_deck_with_0_1_is_found_as_before(self):
-        deck = CameraDeck.from_crazyflie(FakeCrazyflie(FakeCameraEndpoint()))
-        self.assertEqual(deck.contract_version, (0, 1))
-        deck.set('framing', self.binned_and_rows_skipped)
-
-    def test_a_deck_with_0_2_is_found_and_its_settings_work(self):
-        cf = FakeCrazyflie(FakeCameraEndpoint(contract_version=(0, 2)))
-        deck = CameraDeck.from_crazyflie(cf)
-        self.assertEqual((deck.contract_version, deck.endpoint_path), ((0, 2), 'deck:bcCam'))
-        self.assertEqual(deck.get('jpeg_quality'), 40)
-        deck.set('jpeg_quality', 60)
-        self.assertEqual(deck.get('jpeg_quality'), 60)
-        script = deck.stored('cfc.test')
-        deck.record(script, 'color_mode', 'grayscale')
-        self.assertEqual([step[1] for step in script.steps], ['camera.color'])
-
-    def test_binning_with_skipped_rows_is_refused_on_0_2_without_sending(self):
-        endpoint = FakeCameraEndpoint(contract_version=(0, 2))
+    def test_binning_with_skipped_rows_is_refused_without_sending(self):
+        endpoint = FakeCameraEndpoint()
         deck = CameraDeck.from_crazyflie(FakeCrazyflie(endpoint))
         with self.assertRaises(CameraDeckError) as raised:
             deck.set('framing', self.binned_and_rows_skipped)
         self.assertIn('binning x 2 needs skip x and y 1', raised.exception.message)
         self.assertEqual([c for c in endpoint.calls if c[0] == 'set' and c[1] == 'camera.framing'], [])
-
-    def test_the_lookup_of_0_2_is_not_kept_for_a_deck_with_0_1(self):
-        cf = FakeCrazyflie(FakeCameraEndpoint(contract_version=(0, 2)))
-        CameraDeck.from_crazyflie(cf)
-        older = FakeCameraEndpoint()
-        cf.apiservice.contract = lambda contract, timeout=None: older.contract(contract, timeout)
-        self.assertEqual(CameraDeck.from_crazyflie(cf).contract_version, (0, 1))
-
-    def test_no_deck_at_either_version_is_none(self):
-        endpoint = FakeCameraEndpoint(contract_version=(0, 3))
-        self.assertIsNone(CameraDeck.from_crazyflie(FakeCrazyflie(endpoint)))
-
-    def test_the_rule_follows_the_version(self):
-        framing = self.binned_and_rows_skipped
-        self.assertIsNone(camera_deck.check_framing(framing))
-        self.assertEqual(camera_deck.check_framing(framing, (0, 2)), 'binning x 2 needs skip x and y 1')
-        self.assertEqual(camera_deck.check_framing(framing._replace(skip=Factor(2, 1)), (0, 2)),
-                         'binning x 2 needs skip x and y 1')
 
 
 class JpegQualityDeckTest(unittest.TestCase):

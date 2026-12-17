@@ -37,7 +37,7 @@ classifiers = [
 requires-python = ">= 3.10"
 
 dependencies = [
-        "cflib @ git+https://github.com/bitcraze/crazyflie-lib-python@ad51426f8533ba3660457a0379669bd13ade65dd",
+        "cflib @ git+https://github.com/bitcraze/crazyflie-lib-python@a35274451c1ab9b3845c954d1ba042325a888d65",
         "setuptools",
         "appdirs~=1.4.0",
         "pyzmq~=27.0",
