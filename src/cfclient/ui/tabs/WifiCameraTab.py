@@ -881,7 +881,7 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
                 return ConnectionStatus('info', 'Camera deck is joining%s...' % (name or ' a network'))
             if self._network_lost:
                 return ConnectionStatus('warn', 'Camera deck lost%s, reconnecting...' % (name or ' the network'),
-                                        NETWORK_LOST_ADVICE)
+                                        self._network_lost_advice())
             if status.state == 'failed':
                 return ConnectionStatus('warn', 'Camera deck could not join%s' % (name or ' the network'),
                                         JOIN_FAILED_ADVICE)
@@ -934,7 +934,7 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
         elif no_crazyflie:
             hint = NOT_CONNECTED_HINT
         elif self._network_lost:
-            hint = '%s %s' % (self._network_lost_text(), NETWORK_LOST_ADVICE)
+            hint = '%s %s' % (self._network_lost_text(), self._network_lost_advice())
         else:
             hint = WIFI_SETUP_HINT
         self._set_placeholder_hint(hint)
@@ -1054,6 +1054,13 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
     def _network_lost_text(self):
         name = self._deck_wifi.ssid if self._deck_wifi is not None else ''
         return NETWORK_LOST_TEXT % (' "%s"' % name if name else '')
+
+    def _network_lost_advice(self):
+        """What to do about a lost network. Once the deck says why it cannot join it again, such as a password that is
+        not accepted, the dialog tells that."""
+        if self._deck_wifi is not None and not self._deck_wifi.lost:
+            return '%s %s' % (NETWORK_LOST_ADVICE, JOIN_FAILED_ADVICE)
+        return NETWORK_LOST_ADVICE
 
     def _stalled_text(self, message):
         """The message for a video that stopped coming, with why when that is known"""

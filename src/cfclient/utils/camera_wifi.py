@@ -91,7 +91,8 @@ SECURITY_NAMES = {0: 'open', 1: 'WEP', 2: 'WPA-PSK', 3: 'WPA2-PSK', 4: 'WPA/WPA2
 # Why a join failed, as the user is told. Never with the password in it.
 FAIL_MESSAGES = {
     'AP_NOT_FOUND': 'The network was not found. Is it in range, and is the name right?',
-    'AUTHENTICATION_FAILED': 'The network did not accept the password.',
+    # With WPA2 the network gives up the join in the same way for a link too weak to check the password
+    'AUTHENTICATION_FAILED': 'The network did not accept the password, or the signal was too weak to check it.',
     'AP_START_FAILED': 'The camera deck could not start its network. Try another channel.',
     'OTHER': 'The camera deck could not join the network.',
     'LOST': 'The camera deck lost the network. Is it still in range, and switched on?',

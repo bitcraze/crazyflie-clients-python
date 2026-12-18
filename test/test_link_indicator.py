@@ -373,6 +373,9 @@ class TabTest(unittest.TestCase):
             html = self.popup_text()
             self.assertIn('closer to the router', html)
             self.assertNotIn('password', html)
+            # Once the deck says why it cannot join again, the dialog tells it
+            self.assertEqual('Open Wifi Camera Settings to see why' in html, not lost)
+            self.assertEqual('Open Wifi Camera Settings to see why' in tab.videoPlaceholderHintLabel.text(), not lost)
         self.joined()
         self.assertEqual(tab.connectionStatusLabel.text(), 'Bitcraze')
         self.assertNotIn('lost', tab.videoPlaceholderHintLabel.text())

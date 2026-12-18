@@ -82,10 +82,12 @@ class JoiningTest(unittest.TestCase):
 
 def tab(status=None, deck_connected=False, mode=WifiMode.JOIN, network=None, pc_on_network=True,
         crazyflie=True, own_network=None, clients=None, lost=False):
-    return SimpleNamespace(_isConnected=crazyflie, _wifi_mode=mode, _deck_wifi=status,
+    fake = SimpleNamespace(_isConnected=crazyflie, _wifi_mode=mode, _deck_wifi=status,
                            _deck_connected=deck_connected, _network=network, _own_network=own_network,
                            _pc_on_network=pc_on_network, _deck_channel_and_clients=lambda: (6, clients),
                            _network_lost=lost)
+    fake._network_lost_advice = lambda: tab_module.WifiCameraTab._network_lost_advice(fake)
+    return fake
 
 
 def text(**kwargs):
