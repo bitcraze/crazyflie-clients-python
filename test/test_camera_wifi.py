@@ -307,7 +307,7 @@ class NoAnswerTest(unittest.TestCase):
     def test_also_when_it_is_why_the_contract_was_not_found(self):
         from cflib.crazyflie.apiservice import ContractNotFoundError, CrazyflieApiserviceError, FirmwareErrno
         endpoint = MagicMock(path='deck:bcCam')
-        error = ContractNotFoundError('bitcraze.wifi@0.1',
+        error = ContractNotFoundError('bitcraze.wifi@1.0',
                                       [(endpoint, CrazyflieApiserviceError(FirmwareErrno.ETIMEDOUT, False))])
         fake = MagicMock()
         fake.state.side_effect = error
@@ -318,7 +318,7 @@ class NoAnswerTest(unittest.TestCase):
     def test_a_contract_that_is_not_there_is_still_no_deck(self):
         from cflib.crazyflie.apiservice import ContractNotFoundError
         fake = MagicMock()
-        fake.state.side_effect = ContractNotFoundError('bitcraze.wifi@0.1')
+        fake.state.side_effect = ContractNotFoundError('bitcraze.wifi@1.0')
         with self.assertRaises(CameraDeckError) as raised:
             CameraWifi(fake, None).status()
         self.assertEqual(raised.exception.kind, 'unavailable')

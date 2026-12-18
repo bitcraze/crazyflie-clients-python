@@ -103,7 +103,7 @@ SCAN_ON_NETWORK_MESSAGE = ('The camera deck is on a network, or joining one. Dis
                            'it stop answering.')
 COUNTRY_REJECTED_MESSAGE = 'The camera deck does not know the country %s.'
 
-# The countries the deck takes for the country setting of bitcraze.wifi 0.1, with the Wifi channels it may use there,
+# The countries the deck takes for the country setting of bitcraze.wifi 1.0, with the Wifi channels it may use there,
 # from the contract in the firmware docs (docs/functional-areas/apiservice-contracts/wifi.md). The country decides the
 # channels the deck scans, joins a network on and makes its own network on. WW, the default, is the channels allowed
 # everywhere, and leaves out 12 and 13 in most countries. A later version may add codes: one that is not here is shown
