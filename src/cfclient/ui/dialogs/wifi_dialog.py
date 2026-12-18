@@ -791,7 +791,8 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
             self.set_status('Starting the network...' if own else 'Connecting...')
         elif state == 'failed':
             # The deck keeps trying to join, until it is told to stop
-            self.set_status('Not connected, trying again')
+            self.set_status('Network lost, joining again' if getattr(status, 'fail', '') == 'LOST'
+                            else 'Not connected, trying again')
             if status.reason and not self._joining:
                 self._set_hint(status.reason)
         else:

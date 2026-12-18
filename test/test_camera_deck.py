@@ -47,7 +47,8 @@ class FramingTest(unittest.TestCase):
         self.assertEqual(valid_scales(1280, 720), [1, 2])    # a quarter would be 320x180
         self.assertEqual(valid_scales(1280, 704), [1, 2, 4])
         self.assertEqual(valid_scales(640, 360), [1])
-        self.assertEqual(valid_scales(128, 64), [1])         # too small after scaling
+        self.assertEqual(valid_scales(128, 64), [1, 2, 4])   # down to 32x16
+        self.assertEqual(valid_scales(16, 8), [1])           # the smallest picture, one block of 16x8
 
     def test_the_steps_of_the_crop_window_grow_with_skip_and_binning(self):
         self.assertEqual(crop_steps(), (16, 8))

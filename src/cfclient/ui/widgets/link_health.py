@@ -56,7 +56,8 @@ LEVEL_COLORS = {'good': COLOR_GOOD, 'medium': COLOR_MEDIUM, 'bad': COLOR_BAD, 'n
 
 # The kinds of connection status, by the icon they get: 'info' is a step not taken yet, 'warn' something to do,
 # 'ok' ready. kind is one of them, text what the status says, the network or the step.
-ConnectionStatus = namedtuple('ConnectionStatus', 'kind text')
+# advice is what to check for a warning, as the deck says why it is not on its network, '' for the usual advice
+ConnectionStatus = namedtuple('ConnectionStatus', 'kind text advice', defaults=('',))
 # How the video does, while it streams: level is a key of LEVEL_COLORS, text what it says
 VideoStatus = namedtuple('VideoStatus', 'level text')
 
@@ -213,7 +214,7 @@ def _video_html(stalled, summary):
 
 def _connection_html(connection, network, own_network, dbm, clients, pc_on_network):
     """The headline of the details while the video does not stream: the connection, and what to do next"""
-    kind, text = connection
+    kind, text, advice = connection
     if kind == 'ok':
         if own_network:
             headline = 'Camera deck network "%s"' % network if network else 'Camera deck network'
@@ -237,7 +238,7 @@ def _connection_html(connection, network, own_network, dbm, clients, pc_on_netwo
         return '<p><b>%s</b></p><p>%s</p>' % (escape(headline), escape(more))
     html = '<p><b>%s</b></p>' % escape(text)
     if kind == 'warn':
-        html += '<p>Check the network name and the password in Wifi Camera Settings.</p>'
+        html += '<p>%s</p>' % escape(advice or 'Check the network name and the password in Wifi Camera Settings.')
     return html
 
 

@@ -66,6 +66,7 @@ class NetworksFromScanTest(unittest.TestCase):
 
 class ScanButtonTest(unittest.TestCase):
     def dialog(self, link='usb://0', ssid=None, config=None, country=None, **wifi_arguments):
+        CameraWifi.forget_network_history()      # what an earlier test left
         helper = MagicMock()
         helper.cf.link_uri = link
         helper.cf.is_connected.return_value = True

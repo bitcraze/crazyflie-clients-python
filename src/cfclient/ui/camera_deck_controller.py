@@ -212,6 +212,8 @@ class CameraDeckController(QObject):
 
     def _handle(self, kind, argument):
         if kind == 'find':
+            # A Crazyflie that just connected: a network another one lost is not this one's
+            CameraWifi.forget_network_history()
             self._start(self._find(argument), CameraWifi.from_crazyflie(argument))
         elif kind == 'attach':
             self._start(*argument)

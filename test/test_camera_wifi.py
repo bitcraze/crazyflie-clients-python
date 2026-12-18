@@ -13,7 +13,7 @@ if not camera_wifi.WIFI_API_AVAILABLE:
     raise unittest.SkipTest('cflib without cf.wifi')
 
 from cflib.crazyflie.apiservice import ApiserviceErrorCode, EndpointError  # noqa: E402
-from cflib.crazyflie.wifi import AccessPoint, WifiAuth, WifiState  # noqa: E402
+from cflib.crazyflie.wifi import AccessPoint, WifiAuth, WifiFailReason, WifiState  # noqa: E402
 
 from cfclient.utils.camera_deck_fake import FakeWifi  # noqa: E402
 from cfclient.utils.camera_wifi import (AP_ADDRESS, CameraWifi, StaticAddress, access_point, station,  # noqa: E402
@@ -30,6 +30,7 @@ def idle_mock():
 
 
 def make(**arguments):
+    CameraWifi.forget_network_history()      # what an earlier test left
     fake = FakeWifi(scan_seconds=0.01, join_seconds=0.01, **arguments)
     return CameraWifi(fake, fake.contracts), fake
 
@@ -105,6 +106,47 @@ class JoinTest(unittest.TestCase):
         with self.assertRaises(CameraDeckError) as raised:
             make()[0].join('Nowhere', PASSWORD)
         self.assertIn('not found', raised.exception.message)
+
+    def test_a_secured_network_without_a_password_is_not_found_and_the_password_is_mentioned(self):
+        # The deck only looks for a network that takes what it has, so it reports not found, not a wrong password
+        with self.assertRaises(CameraDeckError) as raised:
+            make()[0].join('QuatroGansos', '')
+        self.assertIn('not found', raised.exception.message)
+        self.assertIn('password', raised.exception.message)
+
+    def test_a_lost_network_is_said_and_the_deck_joins_it_again(self):
+        wifi, fake = make()
+        wifi.join('QuatroGansos', PASSWORD)
+        fake.lose_network()
+        status = wifi.status()
+        self.assertEqual((status.state, status.fail, status.channel), ('failed', 'LOST', None))
+        self.assertIn('lost the network', status.reason)
+
+    def test_a_lost_network_that_is_not_found_again_asks_to_check_the_network_not_the_password(self):
+        # The deck replaces LOST with the reason of the join after it, as for a network that was switched off
+        wifi, fake = make()
+        wifi.join('QuatroGansos', PASSWORD)
+        wifi.status()
+        fake.lose_network()
+        fake.contracts.wifi.values['fail_reason'] = int(WifiFailReason.AP_NOT_FOUND)
+        status = wifi.status()
+        self.assertEqual((status.state, status.fail), ('failed', 'LOST'))
+        self.assertIn('switched on', status.reason)
+        self.assertNotIn('password', status.reason)
+        # Still so while the deck keeps looking
+        self.assertEqual(wifi.status().reason, status.reason)
+
+    def test_a_loss_is_forgotten_when_the_deck_is_back_or_joins_anew(self):
+        wifi, fake = make()
+        wifi.join('QuatroGansos', PASSWORD)
+        fake.lose_network()
+        wifi.status()
+        wifi.join('QuatroGansos', PASSWORD)
+        self.assertEqual(wifi.status().fail, '')
+        wifi.leave()
+        with self.assertRaises(CameraDeckError) as raised:
+            wifi.join('Nowhere', PASSWORD)
+        self.assertIn('name and the password', raised.exception.message)
 
     def test_a_join_that_takes_too_long_times_out(self):
         fake = FakeWifi(join_seconds=5)
@@ -292,6 +334,20 @@ class ChannelAndClientsTest(unittest.TestCase):
         del fake.contracts.wifi.values['ap_clients']
         status = wifi.status()
         self.assertEqual((status.state, status.channel, status.clients), ('got_ip', None, None))
+
+    def test_the_channel_has_the_width_the_deck_says(self):
+        wifi, _ = make(access_points=[('Wide', -30, 11, 3, '00:00:00:00:00:01', 40)])
+        self.assertEqual([(a.channel, a.channel.width, a.channel.center) for a in wifi.scan()], [(11, 40, 2452)])
+        channel = wifi.join('Wide', PASSWORD).channel
+        self.assertEqual((channel, channel.width, channel.center), (11, 40, 2452))
+
+    def test_a_firmware_without_the_width(self):
+        wifi, fake = make()
+        wifi.join('QuatroGansos', PASSWORD)
+        del fake.contracts.wifi.values['channel_width']
+        del fake.contracts.wifi.values['center_freq']
+        channel = wifi.status().channel
+        self.assertEqual((channel, channel.width, channel.center), (8, 0, 0))
 
 
 class NoAnswerTest(unittest.TestCase):

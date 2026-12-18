@@ -59,6 +59,7 @@ from cfclient.utils.camera_deck import (AE_PERIODS_MAX, AE_PERIODS_MIN, AE_RANGE
                                         NOISE_REDUCTION_STRENGTH_MAX, SHARPNESS_MAX, CameraDeck,
                                         check_framing)
 from cfclient.utils.camera_wifi import COUNTRIES, ap_channels, country_channels
+from cfclient.utils.radio_wifi_channels import wifi_frequency
 from cfclient.utils.stream_health import COUNTER_PATHS
 
 __author__ = 'Bitcraze AB'
@@ -70,10 +71,11 @@ ENDPOINT_PATH = 'deck:bcCam'
 # The time of one sensor row at the default framing: a line of 1660 clocks at 37 MHz
 ROW_US = 1660 / 37.0
 
-# The networks of a scan: (name, signal, channel, security, address). Security is a WifiAuth value.
+# The networks of a scan: (name, signal, channel, security, address) and the width of the channel in MHz, 20 when left
+# out. Security is a WifiAuth value. A 40 MHz channel here has its second half below the primary channel.
 DEFAULT_ACCESS_POINTS = (
     ('QuatroGansos', -26, 8, 3, '50:d4:f7:09:ae:26'),
-    ('DIRECT-UpC48x Series', -51, 11, 3, '32:cd:a7:b4:89:70'),
+    ('DIRECT-UpC48x Series', -51, 11, 3, '32:cd:a7:b4:89:70', 40),
     ('QuatroGansos', -76, 8, 3, '50:d4:f7:09:a0:4e'),
     ('Guest', -80, 1, 0, '50:d4:f7:09:ad:ca'),
 )
@@ -81,6 +83,14 @@ DEFAULT_ACCESS_POINTS = (
 
 def _error(code, detail):
     return EndpointError(code, detail)
+
+
+def _width_and_center(access_point):
+    """The width and the centre frequency, in MHz, of the channel of one of the networks of a scan"""
+    channel = access_point[2]
+    width = access_point[5] if len(access_point) > 5 else 20
+    # 40 MHz: the second half below the primary channel, where there is room, as on 11
+    return width, wifi_frequency(channel) + (0 if width == 20 else (-10 if channel > 4 else 10))
 
 
 # The camera.framing of the deck on the wire: crop x, y, width, height as u16, then skip, binning and scale x and y as
@@ -560,7 +570,8 @@ class FakeContracts:
 
     def __init__(self, wifi):
         self.wifi = FakeContract(wifi, 'wifi', {'mode': 0, 'ssid': b'', 'ap_channel': 6, 'fail_reason': 0,
-                                                'country': 'WW', 'rssi': 0, 'channel': 0, 'ap_clients': 0})
+                                                'country': 'WW', 'rssi': 0, 'channel': 0, 'channel_width': 0,
+                                                'center_freq': 0, 'ap_clients': 0})
         self.network = FakeContract(wifi, 'network', {'ipv4.mode': 1})
         self.storage = FakeStorage(None)
 
@@ -615,10 +626,9 @@ class FakeWifi:
             raise WifiScanError('The scan failed on the deck')
         # The deck scans the channels of its country, which a scan takes while the deck is not on a network
         self._country = self.contracts.wifi.values['country']
-        found = [AccessPoint(name.encode(), rssi, channel, WifiAuth(security), bytes(int(part, 16) for part in
-                                                                                     address.split(':')))
-                 for name, rssi, channel, security, address in self._access_points
-                 if channel in country_channels(self._country)]
+        found = [AccessPoint(ap[0].encode(), ap[1], ap[2], WifiAuth(ap[3]),
+                             bytes(int(part, 16) for part in ap[4].split(':')), *_width_and_center(ap))
+                 for ap in self._access_points if ap[2] in country_channels(self._country)]
         return sorted(found, key=lambda ap: ap.rssi, reverse=True)
 
     def set_credentials(self, ssid, password):
@@ -669,7 +679,7 @@ class FakeWifi:
         time.sleep(self._join_seconds)
         self._access_point = access_point
         if access_point:
-            self.contracts.wifi.values['channel'] = wifi['ap_channel']
+            self._set_channel(wifi['ap_channel'], 20)       # the own network is 20 MHz wide
             self._state, self._has_address = WifiState.CONNECTED, True
             self._address = IpInfo(IPv4Address(network['ipv4.static_address']), IPv4Address('255.255.255.0'),
                                    IPv4Address('0.0.0.0'), IPv4Address('0.0.0.0'))
@@ -681,14 +691,17 @@ class FakeWifi:
             reason = WifiFailReason.AP_NOT_FOUND
         else:
             needed = '' if known[0][3] == WifiAuth.OPEN else self._passwords.get(self._ssid.decode(), self.PASSWORD)
-            if self._password != needed:
+            if bool(self._password) != bool(needed):
+                # The deck only looks for a network that takes what it has, a password or none
+                reason = WifiFailReason.AP_NOT_FOUND
+            elif self._password != needed:
                 reason = WifiFailReason.AUTHENTICATION_FAILED
         if reason is not None:
             self._state = WifiState.FAILED     # the real one keeps retrying until it is told to disconnect
             self.contracts.wifi.values['fail_reason'] = int(reason)
             raise WifiConnectError(reason)
         self._state, self._has_address = WifiState.CONNECTED, True
-        self.contracts.wifi.values['channel'] = known[0][2]
+        self._set_channel(known[0][2], _width_and_center(known[0])[0])
         if network['ipv4.mode'] == 2:
             self._address = IpInfo(IPv4Address(network['ipv4.static_address']),
                                    IPv4Address(ipaddress.IPv4Network(
@@ -698,10 +711,21 @@ class FakeWifi:
             self._address = self.IP_INFO
         return self._address.ip
 
+    def _set_channel(self, channel, width):
+        self.contracts.wifi.values.update(channel=channel, channel_width=width,
+                                          center_freq=_width_and_center((None, None, channel, None, None, width))[1])
+
+    def lose_network(self):
+        """The network the deck is on goes away, as the deck reports it: failed, lost, and no address"""
+        self.contracts.wifi.values.update(channel=0, channel_width=0, center_freq=0, ap_clients=0,
+                                          fail_reason=int(WifiFailReason.LOST))
+        self._state = WifiState.FAILED
+        self._has_address = False
+
     def disconnect(self):
         self.check_trusted()
         self.calls.append(('disconnect',))
-        self.contracts.wifi.values.update(channel=0, ap_clients=0)
+        self.contracts.wifi.values.update(channel=0, channel_width=0, center_freq=0, ap_clients=0)
         self._state = WifiState.DISCONNECTED
         self._has_address = False
         self._access_point = False

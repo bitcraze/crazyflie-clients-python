@@ -86,8 +86,8 @@ CROP_WIDTH_STEP = 16
 CROP_HEIGHT_STEP = 8
 MAX_SKIP = 4
 MAX_SCALE = 4
-# TODO(hardware test): the smallest output size that works is not known, this is what the sensor's scaler can do
-MIN_OUTPUT_SIZE = (56, 42)
+# The smallest picture is one block of the encoder, 16 x 8 pixels, at any skip, binning and scale (camera contract 0.3)
+MIN_OUTPUT_SIZE = (16, 8)
 
 # The exposure is in microseconds, 0 to 800 ms as the contract has it. The deck rounds it to a whole number of sensor
 # rows and makes it at least one row, so the shortest is one row, which depends on the framing.

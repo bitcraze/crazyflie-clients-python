@@ -218,24 +218,6 @@ QFrame#videoFrame QLabel { color: #d0d0d0; }</string></property>
        <property name="title"><string>Command Based Flight Control</string></property>
        <layout class="QVBoxLayout" name="commanderOuterLayout">
         <item>
-         <layout class="QHBoxLayout" name="supervisorLayout">
-          <item>
-           <widget class="QLabel" name="supervisorTitleLabel">
-            <property name="text"><string>Supervisor:</string></property>
-           </widget>
-          </item>
-          <item>
-           <widget class="QLabel" name="supervisorStateLabel"/>
-          </item>
-          <item>
-           <spacer name="supervisorSpacer">
-            <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
-            <property name="sizeHint" stdset="0"><size><width>40</width><height>0</height></size></property>
-           </spacer>
-          </item>
-         </layout>
-        </item>
-        <item>
          <layout class="QHBoxLayout" name="commanderLayout">
           <property name="leftMargin"><number>0</number></property>
           <property name="topMargin"><number>0</number></property>
@@ -320,6 +302,41 @@ QFrame#videoFrame QLabel { color: #d0d0d0; }</string></property>
  <property name="toolTip"><string>Rotate clockwise</string></property>
  <property name="text"><string>CW</string></property>
 </widget></item>
+         </layout>
+        </item>
+        <item>
+         <layout class="QVBoxLayout" name="supervisorLayout">
+          <property name="leftMargin"><number>12</number></property>
+          <item>
+           <spacer name="supervisorTopSpacer">
+            <property name="orientation"><enum>Qt::Orientation::Vertical</enum></property>
+            <property name="sizeHint" stdset="0"><size><width>0</width><height>0</height></size></property>
+           </spacer>
+          </item>
+          <item>
+           <widget class="QFrame" name="supervisorFrame">
+            <layout class="QVBoxLayout" name="supervisorFrameLayout">
+             <property name="leftMargin"><number>10</number></property>
+             <property name="topMargin"><number>6</number></property>
+             <property name="rightMargin"><number>10</number></property>
+             <property name="bottomMargin"><number>6</number></property>
+             <item>
+              <widget class="QLabel" name="supervisorTitleLabel">
+               <property name="text"><string>Supervisor:</string></property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QLabel" name="supervisorStateLabel"/>
+             </item>
+            </layout>
+           </widget>
+          </item>
+          <item>
+           <spacer name="supervisorBottomSpacer">
+            <property name="orientation"><enum>Qt::Orientation::Vertical</enum></property>
+            <property name="sizeHint" stdset="0"><size><width>0</width><height>0</height></size></property>
+           </spacer>
+          </item>
          </layout>
         </item>
         <item>

@@ -29,6 +29,7 @@ import importlib  # noqa: E402
 tab_module = importlib.import_module('cfclient.ui.tabs.WifiCameraTab')
 from cfclient.utils.camera_deck_fake import FakeCameraEndpoint, FakeWifi, fake_deck  # noqa: E402
 from cfclient.utils.camera_wifi import CameraWifi, WifiStatus  # noqa: E402
+from cfclient.ui.widgets.link_health import details_html  # noqa: E402
 from cfclient.utils.wifi_mode import WifiMode  # noqa: E402
 
 
@@ -81,15 +82,15 @@ class JoiningTest(unittest.TestCase):
 
 
 def tab(status=None, deck_connected=False, mode=WifiMode.JOIN, network=None, pc_on_network=True,
-        crazyflie=True, own_network=None, clients=None):
-    return SimpleNamespace(_isConnected=crazyflie, _wifi_mode=mode, _deck_wifi=status,
+        crazyflie=True, own_network=None, clients=None, deck_available=False):
+    return SimpleNamespace(_isConnected=crazyflie, _wifi_mode=mode, _deck_wifi=status, _deck_available=deck_available,
                            _deck_connected=deck_connected, _network=network, _own_network=own_network,
                            _pc_on_network=pc_on_network, _deck_channel_and_clients=lambda: (6, clients))
 
 
 def text(**kwargs):
     """The connection part of the status, as (kind, text)"""
-    return tuple(tab_module.WifiCameraTab._camera_status(tab(**kwargs)))
+    return tuple(tab_module.WifiCameraTab._camera_status(tab(**kwargs)))[:2]
 
 
 def status(state, ssid='QuatroGansos', ip='0.0.0.0'):
@@ -97,8 +98,11 @@ def status(state, ssid='QuatroGansos', ip='0.0.0.0'):
 
 
 class StatusTextTest(unittest.TestCase):
-    def test_without_a_word_from_the_deck(self):
-        self.assertEqual(text(), ('info', 'Camera deck not connected'))
+    def test_without_a_deck(self):
+        self.assertEqual(text(), ('info', 'No camera deck found'))
+
+    def test_a_deck_whose_wifi_is_not_read_yet(self):
+        self.assertEqual(text(deck_available=True), ('info', 'Reading the Wifi of the camera deck...'))
 
     def test_without_a_crazyflie(self):
         self.assertEqual(text(crazyflie=False), ('info', 'Connect a Crazyflie'))
@@ -111,6 +115,18 @@ class StatusTextTest(unittest.TestCase):
 
     def test_a_deck_that_could_not_join_is_something_to_do(self):
         self.assertEqual(text(status=status('failed')), ('warn', 'Camera deck could not join "QuatroGansos"'))
+
+    def test_a_deck_that_lost_its_network_joins_it_again(self):
+        self.assertEqual(text(status=status('failed')._replace(fail='LOST')),
+                         ('warn', 'Camera deck lost "QuatroGansos", joining again...'))
+
+    def test_what_to_check_is_why_the_deck_is_off_its_network(self):
+        reason = 'The camera deck lost the network and does not find it again. Is the network switched on?'
+        connection = tab_module.WifiCameraTab._camera_status(tab(status=status('failed')._replace(fail='LOST',
+                                                                                                  reason=reason)))
+        html = details_html(connection, False)
+        self.assertIn('switched on', html)
+        self.assertNotIn('password', html)
 
     def test_a_deck_on_a_network_is_the_network(self):
         self.assertEqual(text(status=status('got_ip', ip='192.168.68.126'), deck_connected=True,
@@ -217,6 +233,31 @@ class NotConnectedTest(unittest.TestCase):
         self.assertFalse(t._streaming)
         self.assertTrue(t._video.isHidden())
         self.assertEqual(t.videoPlaceholderTitleLabel.text(), tab_module.NOT_CONNECTED_TITLE)
+
+    def test_a_supervisor_message_does_not_move_the_video(self):
+        t = self.tab
+        t.show()
+        QApplication.processEvents()
+        without = t.commanderBox.sizeHint().height()
+        t._supervisor_info_bitfield = 0x0010       # flying
+        t._update_supervisor_state_label(True)
+        QApplication.processEvents()
+        self.assertFalse(t.supervisorFrame.isHidden())
+        self.assertEqual(t.commanderBox.sizeHint().height(), without)
+
+    def test_a_deck_that_lost_its_network_says_so_in_the_video_area_also_when_the_video_fails_after(self):
+        t = self.tab
+        t._isConnected = True
+        t._stream_state_changed('streaming', '')
+        reason = 'The camera deck lost the network and does not find it again. Is the network switched on?'
+        t._deck_wifi_changed(WifiStatus('failed', 'Hotspot', '0.0.0.0', '0.0.0.0', '0.0.0.0', '0.0.0.0',
+                                        reason=reason, fail='LOST'))
+        t._stream_state_changed('error', 'Could not reach the camera deck: [Errno 101] Network is unreachable')
+        QApplication.processEvents()
+        hint = t.videoPlaceholderHintLabel.text()
+        self.assertIn('switched on', hint)
+        self.assertNotIn('another network', hint)
+        self.assertNotIn('Errno', hint)
 
     def test_the_video_goes_on_when_the_client_disconnects_on_purpose(self):
         t = self.tab

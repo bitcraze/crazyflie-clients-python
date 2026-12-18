@@ -50,6 +50,7 @@ from collections import namedtuple
 
 from cfclient.utils.camera_deck import (NO_ANSWER_MESSAGE, WIFI_SCRIPT, CameraDeckError, _translate,
                                         no_answer)
+from cfclient.utils.radio_wifi_channels import WifiChannel
 
 __author__ = 'Bitcraze AB'
 __all__ = ['CameraWifi', 'AccessPoint', 'WifiStatus', 'NetworkSetup', 'StaticAddress', 'Remembered', 'security_name',
@@ -90,10 +91,22 @@ SECURITY_NAMES = {0: 'open', 1: 'WEP', 2: 'WPA-PSK', 3: 'WPA2-PSK', 4: 'WPA/WPA2
                   6: 'WPA3-SAE', 7: 'WPA2/WPA3', 0xff: 'unknown'}
 # Why a join failed, as the user is told. Never with the password in it.
 FAIL_MESSAGES = {
-    'AP_NOT_FOUND': 'The network was not found. Is it in range, and is the name right?',
+    # The deck only looks for a network that takes what it has: a secured one without a password, or an open one with
+    # a password, is not found either
+    'AP_NOT_FOUND': ('The network was not found. Is it switched on and in range, and are the name and the password '
+                     'right? A network with a password is not found without one, and an open network not with one.'),
     'AUTHENTICATION_FAILED': 'The network did not accept the password.',
     'AP_START_FAILED': 'The camera deck could not start its network. Try another channel.',
     'OTHER': 'The camera deck could not join the network.',
+    'LOST': 'The camera deck lost the network. It tries to join it again.',
+}
+# Why the deck cannot join again a network it had joined and lost. The name and the password were right then, so it is
+# the network to check. The other reasons get the one of LOST.
+LOST_MESSAGES = {
+    'AP_NOT_FOUND': ('The camera deck lost the network and does not find it again. Is the network switched on and in '
+                     'range? The camera deck keeps looking for it.'),
+    'AUTHENTICATION_FAILED': ('The camera deck lost the network, and the network no longer accepts the password. Was '
+                              'the password of the network changed?'),
 }
 NO_ADDRESS_MESSAGE = ('The camera deck joined the network but did not get an address in time. Does the network have '
                       'a DHCP server?')
@@ -164,9 +177,12 @@ AP_CHANNEL_MAX = 13
 # for none, and ip, netmask, gateway and dns are text. mode is 'station' or 'access_point', reason says why it
 # failed, and country is the code of the country the deck is set to, '' when it is not known. channel is the Wifi
 # channel the deck is on, and clients the number of devices that have joined its own network, both None when not known
-# (or not on a network, or not running its own).
-WifiStatus = namedtuple('WifiStatus', 'state ssid ip netmask gateway dns mode reason country channel clients',
-                        defaults=('station', '', '', None, None))
+# (or not on a network, or not running its own). channel is a WifiChannel, which also has the width of the channel when
+# the deck says. fail is the name of the WifiFailReason, '' for none. It is 'LOST' for a network the deck had joined and
+# lost, also when the deck then fails to join it again for another reason, which reason then says.
+WifiStatus = namedtuple('WifiStatus', 'state ssid ip netmask gateway dns mode reason country channel clients fail',
+                        defaults=('station', '', '', None, None, ''))
+# channel is a WifiChannel, with the width of the channel when the deck says
 AccessPoint = namedtuple('AccessPoint', 'ssid rssi channel security bssid')
 # The address the deck is told to have in a network it joins: all text, the netmask like 255.255.255.0, and the gateway
 # and the DNS server '' for none
@@ -287,6 +303,11 @@ class CameraWifi:
     # deck reports jumps between the states of the attempt, so what the UI shows follows this instead. It is kept for
     # the class, as the dialog that joins and the tab that shows it have a CameraWifi each.
     joining = None
+    # If the deck was on a network, and then if it lost it: the deck reports the loss with the fail reason LOST, which a
+    # join that fails after it replaces, and from then on only a client that remembers knows the network was lost. Kept
+    # for the class, like joining.
+    _was_on_network = False
+    _lost = False
 
     def __init__(self, wifi, contracts=None):
         self._wifi = wifi
@@ -322,7 +343,10 @@ class CameraWifi:
             raise self._error(e, 'The scan failed')
         except Exception as e:
             raise self._error(e, 'The scan failed')
-        return [AccessPoint(ap.ssid.decode('utf-8', errors='replace'), ap.rssi, ap.channel, int(ap.auth), ap.bssid)
+        # A deck from before Dec 17 2026 does not send the width, cflib gives 0 then
+        return [AccessPoint(ap.ssid.decode('utf-8', errors='replace'), ap.rssi,
+                            WifiChannel(ap.channel, getattr(ap, 'channel_width', 0), getattr(ap, 'center_freq', 0)),
+                            int(ap.auth), ap.bssid)
                 for ap in found]
 
     def join(self, ssid, password, static=None, timeout=JOIN_TIMEOUT, country=DEFAULT_COUNTRY):
@@ -351,6 +375,8 @@ class CameraWifi:
     def start(self, setup, timeout=JOIN_TIMEOUT):
         """Set the deck up with a NetworkSetup and bring the network up"""
         CameraWifi.joining = setup.ssid
+        # A new network, or the same one again: a failure now is one of the join
+        CameraWifi.forget_network_history()
         try:
             self._apply(setup)
             self._wifi.connect(timeout=timeout)
@@ -400,14 +426,23 @@ class CameraWifi:
             ssid = self._ssid(wifi)
             country = self._country()
             mode = 'access_point' if wifi is not None and wifi.get('mode') == MODE_ACCESS_POINT else 'station'
-            reason = ''
+            reason = fail = ''
             if state == getattr(WifiState, 'FAILED', None) and wifi is not None:
-                reason = _fail_message(_fail_reason(wifi.get('fail_reason')))
+                fail_reason = _fail_reason(wifi.get('fail_reason'))
+                fail = getattr(fail_reason, 'name', '')
+                if fail == 'LOST' or CameraWifi._was_on_network:
+                    CameraWifi._lost = True
+                if CameraWifi._lost:
+                    reason = LOST_MESSAGES.get(fail, FAIL_MESSAGES['LOST'])
+                    fail = 'LOST'
+                else:
+                    reason = _fail_message(fail_reason)
+            self._remember_network(state)
             if state != getattr(WifiState, 'CONNECTED', None):
                 return WifiStatus(_state_name(state), ssid, NO_ADDRESS, NO_ADDRESS, NO_ADDRESS, NO_ADDRESS, mode,
-                                  reason, country)
+                                  reason, country, fail=fail)
             info = self._wifi.ip_info()
-            channel = self._count(wifi, 'channel') or None      # 0 when idle
+            channel = self._channel(wifi)
             clients = self._count(wifi, 'ap_clients') if mode == 'access_point' else None
         except Exception as e:
             raise self._error(e, 'Could not read the Wifi of the camera deck')
@@ -415,6 +450,31 @@ class CameraWifi:
         # The link is up first, and the deck has an address a moment after
         return WifiStatus('connected' if address[0] == NO_ADDRESS else 'got_ip', ssid, *address, mode, reason,
                           country, channel, clients)
+
+    @staticmethod
+    def forget_network_history():
+        """Forget whether the deck was on a network, for another Crazyflie or deck"""
+        CameraWifi._was_on_network = CameraWifi._lost = False
+
+    @staticmethod
+    def _remember_network(state):
+        """Follow the state of the deck, to know if a failure later is a lost network"""
+        if state == getattr(WifiState, 'CONNECTED', None):
+            CameraWifi._was_on_network, CameraWifi._lost = True, False
+        elif state != getattr(WifiState, 'FAILED', None):
+            CameraWifi._was_on_network = CameraWifi._lost = False
+        else:
+            CameraWifi._was_on_network = False
+
+    @classmethod
+    def _channel(cls, wifi):
+        """The WifiChannel the deck is on, None when it is on none. The width can change while it is on the network,
+        so it is read each time."""
+        number = cls._count(wifi, 'channel')      # 0 when not connected
+        if not number:
+            return None
+        # Not in a firmware from before Dec 17 2026, and 0 when the deck does not know
+        return WifiChannel(number, cls._count(wifi, 'channel_width') or 0, cls._count(wifi, 'center_freq') or 0)
 
     @staticmethod
     def _count(wifi, path):

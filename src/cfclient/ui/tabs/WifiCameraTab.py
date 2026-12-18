@@ -84,6 +84,8 @@ STALLED_MESSAGE = 'No video from the camera deck'
 STREAM_NO_VIDEO_MESSAGE = 'No video came from the camera deck.'
 
 COLOR_RED = '#F01111'
+# The box of the supervisor message, with the color of its border
+STYLE_SUPERVISOR_FRAME = 'QFrame#supervisorFrame { border: 1px solid %s; border-radius: 6px; }'
 COLOR_STREAM = '#5CC059'
 COLOR_CAMERA = '#CCCCCC'
 COLOR_ICON_ENABLED = '#202020'
@@ -287,10 +289,11 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
         # Supervisor
         self._supervisor_info_bitfield = 0
         self._supervisor_info_supported = True
-        for widget in (self.supervisorTitleLabel, self.supervisorStateLabel):
-            policy = widget.sizePolicy()
-            policy.setRetainSizeWhenHidden(False)
-            widget.setSizePolicy(policy)
+        # Right of the flight controls, only shown when the supervisor needs attention. Its room is kept, so that
+        # nothing moves when it comes and goes.
+        policy = self.supervisorFrame.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self.supervisorFrame.setSizePolicy(policy)
         self.armButton.clicked.connect(self.updateArm)
         self._update_supervisor_and_arming(False)
 
@@ -420,6 +423,10 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
                              (self.commanderYawRightButton, 'arrow-clockwise.svg')):
             button.setIcon(_tinted_icon(icon, enabled, disabled, top_padding=UP_DOWN_ICON_TOP_PADDING))
         self.detailsArrowLabel.setPixmap(_tinted_pixmap('chevron-down.svg', enabled, DETAILS_ARROW_SIZE))
+        # The box of the supervisor message has the grey of the group boxes, which the Fusion style draws in the
+        # window color made darker, and rounded corners, which the style does not draw
+        outline = self.palette().window().color().darker(140).name()
+        self.supervisorFrame.setStyleSheet(STYLE_SUPERVISOR_FRAME % outline)
         # The bars of the signal are drawn in the color of the text too
         if getattr(self, '_theme_icons_ready', False):
             self._update_signal()
@@ -524,6 +531,12 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
             self._update_stream_button()
             if state == 'error':
                 self._show_deck_wifi()
+                lost = self._deck_lost_text()
+                if lost:
+                    # The video stopped as the deck is off its network: about this computer's network is no help
+                    message = self._stream_error = ''
+                    self._update_camera_status()
+                    return
                 if not self._pc_on_network:
                     # The likely reason when no video came: this computer cannot reach the deck's network
                     first = STREAM_NO_VIDEO_MESSAGE if message == NO_ANSWER_MESSAGE else message
@@ -809,6 +822,14 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
         self.streamButton.setEnabled(not reason)
         self.streamButton.setToolTip(reason or 'Start the video')
 
+    def _deck_lost_text(self):
+        """Why the deck is not on the network it was set up for, as the deck says, '' when it is on it or does not
+        try to be"""
+        status = self._deck_wifi
+        if status is None or status.state != 'failed':
+            return ''
+        return status.reason
+
     def _check_computer_network(self):
         """The computer can join or leave a network at any time, which the deck does not tell"""
         if self._deck_wifi is not None and self._deck_wifi.state == 'got_ip':
@@ -844,13 +865,21 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
             name = ' "%s"' % status.ssid if status.ssid else ''
             if status.state in ('connecting', 'connected'):
                 return ConnectionStatus('info', 'Camera deck is joining%s...' % (name or ' a network'))
+            if status.state == 'failed' and getattr(status, 'fail', '') == 'LOST':
+                # The deck joins it again by itself, and a weak link can give a short loss
+                return ConnectionStatus('warn', 'Camera deck lost%s, joining again...' % (name or ' the network'),
+                                        status.reason)
             if status.state == 'failed':
-                return ConnectionStatus('warn', 'Camera deck could not join%s' % (name or ' the network'))
+                return ConnectionStatus('warn', 'Camera deck could not join%s' % (name or ' the network'),
+                                        status.reason)
             return ConnectionStatus('info', 'Camera deck is not on Wifi')
         if not self._deck_connected and not self._isConnected:
             return ConnectionStatus('info', 'Connect a Crazyflie')
+        if not self._deck_connected and not self._deck_available:
+            return ConnectionStatus('info', 'No camera deck found')
         if not self._deck_connected:
-            return ConnectionStatus('info', 'Camera deck not connected')
+            # Found, but its Wifi could not be read yet, as while the Wifi dialog scans or joins
+            return ConnectionStatus('info', 'Reading the Wifi of the camera deck...')
 
         own = mode == WifiMode.CREATE
         name = self._own_network if own else self._network
@@ -894,6 +923,8 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
                 hint = '%s<p>%s</p>' % (warning_html(self._network_advice()), hint)
         elif no_crazyflie:
             hint = NOT_CONNECTED_HINT
+        elif self._deck_lost_text():
+            hint = warning_html(self._deck_lost_text())
         else:
             hint = WIFI_SETUP_HINT
         self._set_placeholder_hint(hint)
@@ -1165,6 +1196,9 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
             self._camera_panel.set_unavailable(())
             self._store_status_changed(None, '')
             self._deck_wifi_changed(None)
+        else:
+            # The status says the deck was found, also before its Wifi is read
+            self._update_camera_status()
 
     def _flight_command(self, action):
         current_z = self._helper.pose_logger.position[2]
@@ -1233,9 +1267,7 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
         self.supervisorStateLabel.setText(text)
         self.supervisorStateLabel.setStyleSheet('color: %s' % COLOR_RED if is_problem else '')
         # The room is kept when hidden, so the flight controls do not move when the state changes
-        shown = bool(text) and self._supervisor_info_supported
-        self.supervisorTitleLabel.setVisible(shown)
-        self.supervisorStateLabel.setVisible(shown)
+        self.supervisorFrame.setVisible(bool(text) and self._supervisor_info_supported)
 
     def _update_supervisor_and_arming(self, connected):
         self._update_supervisor_state_label(connected)
