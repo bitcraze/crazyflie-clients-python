@@ -308,7 +308,7 @@ INFO_JPEG_QUALITY = _info(
      'WiFi: a frame is lost if any part of it is lost, so larger frames are lost more often on a weak connection. '
      'Lower it if the video stutters.'],
     ['Changing it restarts the video for a moment, so it is sent when the slider is let go.',
-     'The deck starts at 40.'])
+     'The deck starts at %d.' % PICTURE_DEFAULTS['jpeg_quality']])
 INFO_SHARPNESS = _info(
     'Makes edges look crisper by boosting the contrast along them. 0 is no sharpening.',
     ['Detail: higher values help marker and tag detection. Lower values give a softer picture, which '

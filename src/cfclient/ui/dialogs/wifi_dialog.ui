@@ -154,6 +154,12 @@
        </layout>
       </item>
       <item>
+       <widget class="QLabel" name="joinPasswordHintLabel">
+        <property name="visible"><bool>false</bool></property>
+        <property name="wordWrap"><bool>true</bool></property>
+       </widget>
+      </item>
+      <item>
        <widget class="QLabel" name="joinSecurityHintLabel">
         <property name="visible"><bool>false</bool></property>
         <property name="wordWrap"><bool>true</bool></property>
@@ -211,15 +217,21 @@
           <property name="echoMode"><enum>QLineEdit::EchoMode::Password</enum></property>
          </widget>
         </item>
-        <item row="3" column="0">
+        <item row="3" column="0" colspan="2">
+         <widget class="QLabel" name="createPasswordHintLabel">
+          <property name="visible"><bool>false</bool></property>
+          <property name="wordWrap"><bool>true</bool></property>
+         </widget>
+        </item>
+        <item row="4" column="0">
          <widget class="QLabel" name="createChannelLabel">
           <property name="text"><string>Channel</string></property>
          </widget>
         </item>
-        <item row="3" column="1">
+        <item row="4" column="1">
          <widget class="QComboBox" name="createChannelCombo"/>
         </item>
-        <item row="4" column="0" colspan="2">
+        <item row="5" column="0" colspan="2">
          <widget class="QLabel" name="createChannelHintLabel">
           <property name="wordWrap"><bool>true</bool></property>
          </widget>

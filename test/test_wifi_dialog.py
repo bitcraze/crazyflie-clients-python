@@ -347,6 +347,29 @@ class JoinTest(unittest.TestCase):
         self.assertTrue(wait_for(lambda: not dialog.forgetButton.isHidden()))
 
 
+class PasswordCharactersTest(unittest.TestCase):
+    """The deck only takes printable ASCII in a password, so the dialog says so before it is sent"""
+
+    def test_a_network_to_join(self):
+        dialog = ScanButtonTest.dialog(self)
+        dialog.networkNameEdit.setText('Home')
+        for password, taken in (('abcdefg~ 1', True), ('l\u00f6senord1', False), ('tab\tinside', False)):
+            dialog.passwordEdit.setText(password)
+            self.assertEqual(dialog.connectButton.isEnabled(), taken)
+            self.assertEqual(dialog.joinPasswordHintLabel.isHidden(), taken)
+            self.assertNotIn(password, dialog.joinPasswordHintLabel.text())
+
+    def test_the_own_network(self):
+        dialog = ScanButtonTest.dialog(self)
+        dialog.createNameEdit.setText('my-deck')
+        dialog.createPasswordEdit.setText('l\u00f6senord1')
+        self.assertFalse(dialog.createButton.isEnabled())
+        self.assertFalse(dialog.createPasswordHintLabel.isHidden())
+        dialog.createSecurityCombo.setCurrentIndex(1)       # open, the password is not used
+        self.assertTrue(dialog.createButton.isEnabled())
+        self.assertTrue(dialog.createPasswordHintLabel.isHidden())
+
+
 class CountryTest(unittest.TestCase):
     ON_13 = [('Near', -30, 6, 3, '00:00:00:00:00:02'), ('Top', -40, 13, 3, '00:00:00:00:00:03')]
 

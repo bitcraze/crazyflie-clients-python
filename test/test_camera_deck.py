@@ -428,7 +428,7 @@ class BinningTest(unittest.TestCase):
 class JpegQualityDeckTest(unittest.TestCase):
     def test_it_is_read_and_set(self):
         deck = fake_deck()
-        self.assertEqual(deck.get('jpeg_quality'), 40)
+        self.assertEqual(deck.get('jpeg_quality'), 50)
         deck.apply('jpeg_quality', 75)
         self.assertEqual(deck.get('jpeg_quality'), 75)
 

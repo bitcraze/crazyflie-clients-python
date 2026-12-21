@@ -212,6 +212,15 @@ def manual_address_problem(address, netmask, gateway, dns=''):
 DEFAULT_CHANNEL = 6
 PASSWORD_MIN_LENGTH = 8
 PASSWORD_MAX_LENGTH = 63
+# Never with the characters in it, as the password is not shown
+PASSWORD_CHARACTERS_HINT = ('The camera deck cannot use this password. It only takes the letters a to z, digits, '
+                            'spaces and common symbols, not letters like \u00e5, \u00e4 and \u00f6.')
+
+
+def password_characters_ok(password):
+    """If the deck takes the characters of a password: printable ASCII, as in a WPA passphrase"""
+    return all(' ' <= character <= '~' for character in password)
+
 
 # Configure 2.x reads the radio settings from the same memory when the Crazyflie connects, and cflib drops a read that
 # starts while another one goes on, so the dialog waits this long before it reads them itself, in milliseconds
@@ -619,7 +628,10 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
         is_open = self.createSecurityCombo.currentIndex() == 1
         self.createPasswordEdit.setEnabled(not is_open)
         self.createPasswordLabel.setEnabled(not is_open)
-        password_ok = is_open or len(self.createPasswordEdit.text()) >= PASSWORD_MIN_LENGTH
+        password = self.createPasswordEdit.text()
+        characters_ok = is_open or password_characters_ok(password)
+        self._show_password_hint(self.createPasswordHintLabel, '' if characters_ok else PASSWORD_CHARACTERS_HINT)
+        password_ok = is_open or (len(password) >= PASSWORD_MIN_LENGTH and characters_ok)
         self.createButton.setEnabled(bool(self.createNameEdit.text()) and password_ok and not self._joining)
 
     def _deck_on_network(self):
@@ -909,12 +921,20 @@ class WifiCameraDialog(QtWidgets.QWidget, wifi_camera_dialog_class):
             self._update_channel_guidance()
             self._update_connect_button()
 
+    def _show_password_hint(self, label, text):
+        if label.text() != text:
+            self._set_label(label, text)
+            self._fit_size()
+
     def _update_connect_button(self, *_):
         """A network needs a name, and a password of the right length unless it is open (or not known to be secured,
-        as for a name that was typed). The deck only accepts 8 to 63 characters."""
+        as for a name that was typed). The deck only accepts 8 to 63 printable ASCII characters."""
         password = self.passwordEdit.text()
+        characters_ok = password_characters_ok(password)
+        self._show_password_hint(self.joinPasswordHintLabel, '' if characters_ok else PASSWORD_CHARACTERS_HINT)
         secured = self._selected_network[2] not in (None, SECURITY_OPEN)
-        password_ok = (not password and not secured) or PASSWORD_MIN_LENGTH <= len(password) <= PASSWORD_MAX_LENGTH
+        password_ok = (not password and not secured) or (
+            PASSWORD_MIN_LENGTH <= len(password) <= PASSWORD_MAX_LENGTH and characters_ok)
         self.connectButton.setEnabled(bool(self.networkNameEdit.text()) and password_ok and not self._joining
                                       and self._manual_address_ready() and self._network_channel_allowed())
 

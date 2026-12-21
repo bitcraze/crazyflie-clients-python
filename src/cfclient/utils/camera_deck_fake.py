@@ -162,7 +162,7 @@ class FakeCameraEndpoint:
             'camera.sharpness': 128,
             'camera.noise_reduction': True,
             'camera.noise_reduction_strength': 18,
-            'camera.jpeg_quality': 40,
+            'camera.jpeg_quality': 50,
             'camera.gamma': bytes((0, 31, 45, 63, 78, 90, 110, 126, 142, 156, 180, 201, 221, 238, 255)),
             'camera.lens_shading': False,
             'camera.lens_shading_gains': bytes(16),
@@ -638,8 +638,9 @@ class FakeWifi:
         ssid = ssid.encode('utf-8') if isinstance(ssid, str) else bytes(ssid)
         if not 1 <= len(ssid) <= 32:
             raise _error(ApiserviceErrorCode.INVALID_VALUE, 'SSID must be 1 to 32 bytes')
-        if password and not 8 <= len(password) <= 63:
-            raise _error(ApiserviceErrorCode.INVALID_VALUE, 'password must be empty or 8 to 63 bytes')
+        if password and not (8 <= len(password) <= 63 and all(' ' <= c <= '~' for c in password)):
+            raise _error(ApiserviceErrorCode.INVALID_VALUE,
+                         'password must be empty or 8 to 63 printable ASCII characters')
         self._ssid, self._password = ssid, password
         self.contracts.wifi.values['ssid'] = ssid
 

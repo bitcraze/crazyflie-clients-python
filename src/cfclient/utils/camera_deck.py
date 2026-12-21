@@ -158,7 +158,7 @@ LENS_SHADING_GAIN_MAX = 127
 # What a camera deck starts with, for going back to it: the reset values of the sensor, read from a deck that had just
 # been switched on, and the color matrix and JPEG quality of the firmware
 PICTURE_DEFAULTS = {
-    'jpeg_quality': 40,
+    'jpeg_quality': 50,
     'awb_speed': 120,
     'awb_fine_speed': 2,
     'awb_tolerance': 0,

@@ -274,7 +274,7 @@ class ResetTest(unittest.TestCase):
 class JpegQualityTest(unittest.TestCase):
     def test_it_is_stored_only_when_it_is_not_the_default(self):
         deck = fake_deck(FakeCameraEndpoint())
-        self.assertEqual(DEFAULTS['jpeg_quality'], 40)
+        self.assertEqual(DEFAULTS['jpeg_quality'], 50)
         save_to_store(deck, settable(deck))
         self.assertEqual(deck.storage.names(), [])
         apply_values(deck, {'jpeg_quality': 70})
