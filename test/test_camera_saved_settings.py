@@ -17,10 +17,10 @@ from PyQt6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 from cfclient.ui.camera_deck_controller import CameraDeckController  # noqa: E402
 from cfclient.ui.widgets.camera_settings import CameraSettingsPanel  # noqa: E402
-from cfclient.utils.camera_deck_fake import fake_deck  # noqa: E402
-from cfclient.utils.camera_settings_file import read_file  # noqa: E402
+from cfclient.utils.camera_deck_fake import CAMERA_TARGET, fake_deck  # noqa: E402
 from cfclient.utils.camera_settings_store import apply_values, save_to_store  # noqa: E402
 
+HEADER = 'type: camera_settings\ncontract: bcCam.camera@1.0\nsettings:\n'
 tab_module = importlib.import_module('cfclient.ui.tabs.WifiCameraTab')
 APP = QApplication.instance() or QApplication([])
 
@@ -61,33 +61,36 @@ class ControllerStoreTest(unittest.TestCase):
         action, ok, message = self.finished(lambda: self.controller.export_settings(self.path))
         self.assertEqual((action, ok), ('export', True))
         self.assertIn('camera.yaml', message)
-        self.assertEqual(read_file(self.path)[0]['ae_target'], 90)
+        with open(self.path) as file:
+            self.assertIn('auto_exposure_target: 90', file.read())
 
     def test_a_file_is_imported_and_the_panel_is_told_what_the_deck_has(self):
         with open(self.path, 'w') as file:
-            file.write('type: camera_settings\nversion: 1\nsettings:\n  ae_target: 90\n  color_mode: grayscale\n')
+            file.write(HEADER + '  auto_exposure_target: 90\n  color: false\n')
         read = []
         self.controller.settingsRead.connect(lambda values, unavailable: read.append(values))
         action, ok, message = self.finished(lambda: self.controller.import_settings(self.path))
         self.assertEqual((action, ok), ('import', True))
         self.assertEqual(self.deck.get('ae_target'), 90)
         self.assertEqual(read[-1]['color_mode'], 'grayscale')
-        self.assertEqual(self.deck.storage.names(), [])
+        self.assertEqual(self.deck.storage.script_ids(), [])
 
     def test_a_file_can_be_stored_in_the_crazyflie_as_it_is_imported(self):
         with open(self.path, 'w') as file:
-            file.write('type: camera_settings\nversion: 1\nsettings:\n  ae_target: 90\n')
+            file.write(HEADER + '  auto_exposure_target: 90\n')
         action, ok, message = self.finished(lambda: self.controller.import_settings(self.path, keep=True))
         self.assertTrue(ok, message)
         self.assertIn('Stored in the Crazyflie', message)
-        self.assertEqual(self.deck.storage.names(), ['cfc.2_tuning'])
+        self.assertEqual(self.deck.storage.script_ids(), [(CAMERA_TARGET, '')])
+        steps = {step.path: step.value for step in self.deck.storage.read(CAMERA_TARGET)}
+        self.assertEqual(steps['auto_exposure_target'], 90)
 
     def test_a_file_that_is_wrong_changes_nothing_and_says_why(self):
         with open(self.path, 'w') as file:
-            file.write('type: camera_settings\nversion: 1\nsettings:\n  ae_target: 900\n  ae_speed: 3\n')
+            file.write(HEADER + '  auto_exposure_target: 900\n  auto_exposure_speed: 3\n')
         action, ok, message = self.finished(lambda: self.controller.import_settings(self.path))
         self.assertFalse(ok)
-        self.assertIn('ae_target', message)
+        self.assertIn('auto_exposure_target', message)
         self.assertEqual(self.deck.get('ae_speed'), 8)
 
     def test_a_file_that_is_not_there_says_so(self):
@@ -100,13 +103,14 @@ class ControllerStoreTest(unittest.TestCase):
         self.controller.storeStatusChanged.connect(lambda status, problem: statuses.append(status))
         action, ok, message = self.finished(self.controller.save_settings)
         self.assertEqual((action, ok), ('save', True))
-        self.assertEqual(self.deck.storage.names(), ['cfc.2_tuning'])
-        self.assertTrue(statuses and len(statuses[-1].ours) == 1)
+        self.assertEqual(self.deck.storage.script_ids(), [(CAMERA_TARGET, '')])
+        self.assertTrue(statuses and len(statuses[-1].stored) == 1)
 
-    def test_saving_the_defaults_says_that_there_is_nothing_to_store(self):
+    def test_saving_tells_the_scripts_of_others_that_win(self):
+        self.deck.storage.put('fixed_exposure')
         action, ok, message = self.finished(self.controller.save_settings)
-        self.assertTrue(ok)
-        self.assertIn('Nothing to store', message)
+        self.assertTrue(ok, message)
+        self.assertIn('fixed_exposure', message)
 
     def test_a_deck_that_is_not_up_says_why_it_was_not_stored(self):
         apply_values(self.deck, {'ae_target': 90})
@@ -117,10 +121,10 @@ class ControllerStoreTest(unittest.TestCase):
 
     def test_reset_deletes_what_is_stored_and_sets_the_defaults(self):
         apply_values(self.deck, {'ae_target': 90})
-        save_to_store(self.deck, {'ae_target': 90})
+        save_to_store(self.deck)
         action, ok, message = self.finished(self.controller.reset_settings)
         self.assertEqual((action, ok), ('reset', True))
-        self.assertEqual(self.deck.storage.names(), [])
+        self.assertEqual(self.deck.storage.script_ids(), [])
         self.assertEqual(self.deck.get('ae_target'), 64)
         self.assertNotIn('mirror', message)     # what the firmware lacks is not a problem of the reset
 
@@ -179,12 +183,16 @@ class PanelStoreTest(unittest.TestCase):
         apply_values(deck, {'ae_target': 90})
         deck.storage.put('fixed_exposure')
         from cfclient.utils.camera_settings_store import store_status
-        save_to_store(deck, {'ae_target': 90})
-        self.panel.set_store_status(store_status(deck))
+        save_to_store(deck)
+        status = store_status(deck)
+        self.panel.set_store_status(status)
         text = self.panel._store_label.text()
-        self.assertIn('Stored: 1 script,', text)
+        self.assertIn('Stored: %d bytes' % status.size, text)
         self.assertIn('1 other script', text)
-        self.assertIn('fixed_exposure', self.panel._store_label.toolTip())
+        self.assertIn('fixed_exposure (mirror)', self.panel._store_label.toolTip())
+        deck.storage.delete(CAMERA_TARGET)
+        self.panel.set_store_status(store_status(deck))
+        self.assertIn('Nothing stored', self.panel._store_label.text())
 
 
 class TabStoreTest(unittest.TestCase):

@@ -42,8 +42,7 @@ from collections import OrderedDict
 from PyQt6.QtCore import QObject, pyqtSignal
 
 from cfclient.utils.camera_deck import CameraDeck, CameraDeckError, CameraFraming
-from cfclient.utils.camera_settings_file import SettingsFileError, read_file, write_file
-from cfclient.utils.camera_settings_store import apply_values, reset_to_defaults, save_to_store, store_status
+from cfclient.utils.camera_settings_store import reset_to_defaults, save_to_store, script_label, store_status
 from cfclient.utils.camera_wifi import NO_ADDRESS, CameraWifi, WifiStatus
 
 __author__ = 'Bitcraze AB'
@@ -364,7 +363,7 @@ class CameraDeckController(QObject):
                 self._read_store_status()
                 return
             message = getattr(self, '_do_' + kind)(argument)
-        except (CameraDeckError, SettingsFileError, OSError) as e:
+        except (CameraDeckError, OSError) as e:
             logger.info('Saved settings: %s failed: %s', kind, e)
             self.storeActionFinished.emit(kind, False, getattr(e, 'message', None) or str(e))
             return
@@ -384,26 +383,21 @@ class CameraDeckController(QObject):
         return values
 
     def _do_export(self, path):
-        values, _, _ = self._deck.read_all()
-        write_file(path, values)
+        self._deck.export_settings(path)
         return 'Exported the settings to %s' % os.path.basename(path)
 
     def _do_import(self, argument):
         path, keep = argument
-        values, warnings = read_file(path)
-        result = apply_values(self._deck, values)
-        what_the_deck_has = self._show_what_the_deck_has()
-        parts = ['Set %d settings from %s' % (len(result.applied), os.path.basename(path))]
-        parts.extend(warnings)
-        parts.extend(_not_set(result.failed))
+        failed = self._deck.import_settings(path)
+        self._show_what_the_deck_has()
+        parts = ['Set the settings of %s' % os.path.basename(path)]
+        parts.extend(_not_set(failed))
         if keep:
-            status = save_to_store(self._deck, what_the_deck_has)
-            parts.append(_stored_text(status))
+            parts.append(_stored_text(save_to_store(self._deck)))
         return '. '.join(parts)
 
     def _do_save(self, _):
-        values, _, _ = self._deck.read_all()
-        return _stored_text(save_to_store(self._deck, values))
+        return _stored_text(save_to_store(self._deck))
 
     def _do_reset(self, remove_foreign):
         result = reset_to_defaults(self._deck, remove_foreign)
@@ -420,6 +414,9 @@ def _not_set(failed):
 
 
 def _stored_text(status):
-    if not status.ours:
-        return 'Nothing to store, the settings are the defaults'
-    return 'Stored in the Crazyflie: %d scripts, %d bytes' % (len(status.ours), status.size)
+    text = 'Stored in the Crazyflie (%d bytes)' % status.size
+    others = status.foreign
+    if others:
+        text += ('. Other scripts stored in the Crazyflie set some of the settings after them, and win: %s'
+                 % ', '.join(script_label(info) for info in others))
+    return text

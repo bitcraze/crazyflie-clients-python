@@ -50,6 +50,7 @@ from cflib.crazyflie.log import LogConfig
 
 from cfclient.utils import radio_wifi_channels as channels
 from cfclient.utils.camera_deck import output_size
+from cfclient.utils.camera_settings_store import script_label
 from cfclient.utils.stream_health import CAUSES, RECENT_SECONDS, StreamHealth, signal_quality
 from cfclient.utils.config import Config
 from cfclient.utils.input import JoystickReader
@@ -1179,7 +1180,8 @@ class WifiCameraTab(TabToolbox, wifi_camera_tab_class):
         others = self._store_status.foreign if self._store_status is not None else []
         option = None
         if others:
-            option = 'Also delete the other scripts stored for the deck (%s)' % ', '.join(i.name for i in others)
+            option = ('Also delete the other scripts that set camera settings (%s). Those that set other things too '
+                      'are kept.' % ', '.join(script_label(info) for info in others))
         remove_others = self._ask('Reset to default',
                                   'Delete what is stored in the Crazyflie for the camera deck, and set the defaults '
                                   'on the deck now? The settings you have now are lost.', option, 'Reset')

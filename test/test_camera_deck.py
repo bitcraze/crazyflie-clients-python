@@ -404,12 +404,6 @@ class FindTest(unittest.TestCase):
             CameraDeck.from_crazyflie(FakeCrazyflie(endpoint))
         self.assertEqual(raised.exception.kind, 'no_answer')
 
-    def test_a_recorded_setting_has_the_full_path_of_the_deck(self):
-        deck = fake_deck()
-        script = deck.stored('cfc.test')
-        deck.record(script, 'color_mode', 'grayscale')
-        self.assertEqual([step[1] for step in script.steps], ['camera.color'])
-
 
 class BinningTest(unittest.TestCase):
     """Binning refuses skipping of columns and of rows"""

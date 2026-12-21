@@ -41,10 +41,11 @@ import time
 from ipaddress import IPv4Address
 from types import SimpleNamespace
 
-from cflib.crazyflie.apiservice import (ApiserviceErrorCode, ContractNotFoundError, EndpointError,
+from cflib.crazyflie.apiservice import (ApiserviceErrorCode, ContractBinding, ContractNotFoundError, EndpointError,
                                         TrustedLinkRequiredError, ValueType)
-from cflib.crazyflie.apiservice_codec import (NO_ARG, MessageKind, Step, TypedValue, build_cmd, build_set,
-                                              check_script_name, encode_step)
+from cflib.crazyflie.apiservice_codec import (NO_ARG, Contract, ContractTarget, MessageKind, Step, TypedValue,
+                                              build_cmd, build_set, check_script_name, encode_step,
+                                              parse_contract_spec)
 from cflib.crazyflie.apiservice_storage import ScriptInfo, StoreFullError, TargetOfflineError
 from cflib.crazyflie.camera import CAMERA_CONTRACT, Camera, CameraFraming, Factor, Rect
 from cflib.crazyflie.wifi import (AccessPoint, IpInfo, WifiAuth, WifiConnectError, WifiFailReason, WifiScanError,
@@ -63,10 +64,15 @@ from cfclient.utils.radio_wifi_channels import wifi_frequency
 from cfclient.utils.stream_health import COUNTER_PATHS
 
 __author__ = 'Bitcraze AB'
-__all__ = ['FakeCameraEndpoint', 'FakeCrazyflie', 'FakeStorage', 'FakeWifi', 'DEFAULT_ACCESS_POINTS', 'fake_deck']
+__all__ = ['CAMERA_TARGET', 'FakeCameraEndpoint', 'FakeCrazyflie', 'FakeStorage', 'FakeWifi', 'DEFAULT_ACCESS_POINTS',
+           'fake_deck']
 
 # The path of the deck in the catalog of the Crazyflie
 ENDPOINT_PATH = 'deck:bcCam'
+# The camera contract as the deck serves it, at the namespace camera
+CAMERA_SERVED = Contract('camera', *parse_contract_spec(CAMERA_CONTRACT))
+# The target of the scripts of the camera contract, as the store lists the stored settings of cf.camera
+CAMERA_TARGET = ContractTarget(*parse_contract_spec(CAMERA_CONTRACT))
 
 # The time of one sensor row at the default framing: a line of 1660 clocks at 37 MHz
 ROW_US = 1660 / 37.0
@@ -220,7 +226,7 @@ class FakeCameraEndpoint:
             raise ContractNotFoundError(contract, [(self, self.unreadable)])
         if contract != CAMERA_CONTRACT:
             raise ContractNotFoundError(contract, [])
-        return FakeCameraBinding(self)
+        return ContractBinding(self, CAMERA_SERVED, parse_contract_spec(CAMERA_CONTRACT))
 
     def advance_stream(self, encoded, sent=None, **dropped):
         """Count frames like the deck does while it streams: encoded made, sent of them sent (all that are not
@@ -252,7 +258,7 @@ class FakeCameraEndpoint:
     def get(self, path, timeout=None):
         return self.get_typed(path, timeout).value
 
-    def set(self, path, value, value_type=None, timeout=None, *, stored=False):
+    def set(self, path, value, value_type=None, timeout=None, *, stored=False, secret=False):
         self.calls.append(('set', path, value))
         self._check_path(path)
         if isinstance(value, int) and not isinstance(value, bool) and value_type is None:
@@ -389,13 +395,26 @@ class FakeCameraEndpoint:
         self._state[path] = value
 
 
-class FakeScript:
-    """A script that is being recorded for FakeStorage, like the StoredScript of cflib"""
+def _target_of(target):
+    """The target of a script, as the store of cflib has it: an endpoint path, or a ContractTarget for a script of a
+    contract (of a ContractBinding)"""
+    if isinstance(target, (str, ContractTarget)):
+        return target
+    if isinstance(target, ContractBinding):
+        return ContractTarget(target.spec.contract_id, target.spec.major, target.spec.minor)
+    return target.path
 
-    def __init__(self, storage, endpoint, name):
+
+class FakeScript:
+    """A script that is being recorded for FakeStorage, like the StoredScript of cflib. A script of a contract has its
+    paths relative to the namespace of the contract, the store puts the namespace before them when it runs it."""
+
+    def __init__(self, storage, target, name, every=False):
         check_script_name(name)
         self._storage = storage
-        self._endpoint = endpoint
+        self.target = _target_of(target)
+        if every:
+            self.target = self.target._replace(every=True)
         self.name = name
         self.steps = []
         self.size = 0
@@ -416,7 +435,7 @@ class FakeScript:
         self.steps.append((MessageKind.CMD, path, arg, arg_type, secret))
 
     def commit(self, timeout=None):
-        self._storage.write(self.name, self.steps, self.size)
+        self._storage.write(self.target, self.name, self.steps, self.size)
 
     def __enter__(self):
         return self
@@ -428,8 +447,9 @@ class FakeScript:
 
 
 class FakeStorage:
-    """The store of the Crazyflie for the scripts of the camera deck, with the limits it has: a few slots, a budget of
-    bytes, and no writing while the deck is not up. replay() does what the Crazyflie does when the deck comes up."""
+    """The store of the Crazyflie (cf.apiservice.storage of cflib), with the limits it has: a few slots, a budget of
+    bytes, and no writing while the deck is not up. Scripts are for an endpoint path or for a contract (a
+    ContractTarget). replay() does what the Crazyflie does when the deck comes up."""
 
     SCRIPT_OVERHEAD = 8
 
@@ -439,28 +459,39 @@ class FakeStorage:
         self.budget = budget
         self.max_script_size = max_script_size
         self.online = True
-        self._scripts = {}      # name -> (steps, size)
+        self._scripts = {}      # (target, name) -> (steps, size)
 
-    def stored(self, endpoint, name=''):
-        return FakeScript(self, endpoint, name)
+    def stored(self, target, name='', *, every=False):
+        return FakeScript(self, target, name, every)
 
-    def write(self, name, steps, size):
+    def write(self, target, name, steps, size):
+        key = (target, name)
         if not steps:
-            self._scripts.pop(name, None)
+            self._scripts.pop(key, None)
             return
         if not self.online:
-            raise TargetOfflineError(ApiserviceErrorCode.COMMAND_REJECTED, 'target offline', ENDPOINT_PATH)
-        others = {k: v for k, v in self._scripts.items() if k != name}
+            raise TargetOfflineError(ApiserviceErrorCode.COMMAND_REJECTED, 'target not online', target)
+        others = {k: v for k, v in self._scripts.items() if k != key}
         used = sum(v[1] + self.SCRIPT_OVERHEAD for v in others.values())
         if len(others) >= self.slots or used + size + self.SCRIPT_OVERHEAD > self.budget:
             raise StoreFullError(ApiserviceErrorCode.COMMAND_REJECTED, 'storage full')
-        self._scripts[name] = (list(steps), size)
+        self._scripts[key] = (list(steps), size)
 
     def delete(self, target, name='', timeout=None):
-        self._scripts.pop(name, None)
+        self._scripts.pop((_target_of(target), name), None)
+
+    def _in_order(self):
+        """The (target, name) of the scripts in the order the Crazyflie runs them: those of a contract first, by
+        version and then name, and then those of an endpoint path by name"""
+        def order(key):
+            target, name = key
+            if isinstance(target, ContractTarget):
+                return (0, target.contract_id, target.major, target.minor, target.every, '', name)
+            return (1, '', 0, 0, False, target, name)
+        return sorted(self._scripts, key=order)
 
     def scripts(self, timeout=None):
-        return [ScriptInfo(ENDPOINT_PATH, name, 0, size) for name, (_, size) in sorted(self._scripts.items())]
+        return [ScriptInfo(target, name, 0, self._scripts[(target, name)][1]) for target, name in self._in_order()]
 
     def free(self, timeout=None):
         return self.budget - sum(size + self.SCRIPT_OVERHEAD for _, size in self._scripts.values())
@@ -469,55 +500,46 @@ class FakeStorage:
         return self.max_script_size
 
     def names(self):
-        return sorted(self._scripts)
+        """The names of the scripts, in the order they run. The default script of a target has the name ''."""
+        return [name for _, name in self._in_order()]
 
-    def put(self, name, path='camera.mirror', value=True, value_type=ValueType.BOOL):
+    def script_ids(self):
+        """The (target, name) of the scripts, in the order they run"""
+        return self._in_order()
+
+    def put(self, name, path='camera.mirror', value=True, value_type=ValueType.BOOL, target=ENDPOINT_PATH):
         """A script that someone else stored"""
-        script = FakeScript(self, None, name)
+        script = FakeScript(self, target, name)
         script.set(path, value, value_type)
         script.commit()
 
     def read(self, target, name='', timeout=None):
         """The steps of a script, the values of secret ones as None like the Crazyflie gives them"""
-        steps = self._scripts.get(name, ([], 0))[0]
+        steps = self._scripts.get((_target_of(target), name), ([], 0))[0]
         return [Step(kind, path, None if secret else value, secret, value_type)
                 for kind, path, value, value_type, secret in steps]
 
     def replay(self):
-        """Run the scripts in the order of their names, as the Crazyflie does when the deck comes up. A script stops
-        at its first step that fails. Returns the names of the steps that failed."""
+        """Run the scripts in their order, as the Crazyflie does when the deck comes up. A script of a contract runs
+        when the deck serves it, with the namespace before its paths. A script stops at its first step that fails.
+        Returns the paths of the steps that failed."""
         failed = []
-        for name in sorted(self._scripts):
-            for kind, path, value, value_type, _ in self._scripts[name][0]:
+        served = self._endpoint.contract(CAMERA_CONTRACT).contract
+        for target, name in self._in_order():
+            prefix = ''
+            if isinstance(target, ContractTarget):
+                if not served.satisfies(target):
+                    continue
+                prefix = served.namespace + '.'
+            for kind, path, value, value_type, _ in self._scripts[(target, name)][0]:
                 if kind != MessageKind.SET:
                     continue
                 try:
-                    self._endpoint.set(path, value, value_type)
+                    self._endpoint.set(prefix + path, value, value_type)
                 except EndpointError:
-                    failed.append(path)
+                    failed.append(prefix + path)
                     break
         return failed
-
-
-class FakeCameraBinding:
-    """The camera contract of the fake deck, like a ContractBinding of cflib: the paths are in the namespace"""
-
-    namespace = 'camera'
-
-    def __init__(self, endpoint):
-        self.endpoint = endpoint
-
-    def path(self, path):
-        return '%s.%s' % (self.namespace, path)
-
-    def get_typed(self, path, timeout=None):
-        return self.endpoint.get_typed(self.path(path), timeout)
-
-    def get(self, path, timeout=None):
-        return self.endpoint.get(self.path(path), timeout)
-
-    def set(self, path, value, value_type=None, timeout=None, *, stored=False, secret=False):
-        self.endpoint.set(self.path(path), value, value_type, timeout, stored=stored)
 
 
 class FakeCrazyflie:

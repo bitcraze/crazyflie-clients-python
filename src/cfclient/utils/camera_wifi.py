@@ -49,7 +49,7 @@ import logging
 from collections import namedtuple
 
 from cfclient.utils.camera_deck import (NO_ANSWER_MESSAGE, WIFI_SCRIPT, CameraDeckError, _translate,
-                                        no_answer)
+                                        no_answer, store_call)
 from cfclient.utils.radio_wifi_channels import WifiChannel
 
 __author__ = 'Bitcraze AB'
@@ -521,16 +521,15 @@ class CameraWifi:
     def remember(self, setup):
         """Remember the setup in the Crazyflie, which sets the deck up again each time it comes up. The password is a
         secret step. Written over USB only. Raises CameraDeckError."""
-        from cfclient.utils.camera_settings_store import _store_call
         try:
             bindings = {'wifi': self._contracts.wifi, 'network': self._contracts.network}
             storage = self._contracts.storage
             endpoint = bindings['wifi'].endpoint
-            script = _store_call(storage.stored, endpoint, WIFI_SCRIPT)
+            script = store_call(storage.stored, endpoint, WIFI_SCRIPT)
             for contract, path, value, value_type, secret in steps_of(setup):
                 script.set(bindings[contract].path(path), value, value_type, secret=secret)
             script.cmd(bindings['wifi'].path('connect'))
-            _store_call(script.commit)
+            store_call(script.commit)
         except (ValueError, TypeError) as e:
             raise CameraDeckError('rejected', 'The network settings are not valid: %s' % e)
         except Exception as e:
@@ -538,19 +537,17 @@ class CameraWifi:
 
     def forget(self):
         """Delete the remembered network. The deck stays on the network it is on until it is switched off."""
-        from cfclient.utils.camera_settings_store import _store_call
         try:
-            _store_call(self._contracts.storage.delete, self._contracts.wifi.endpoint.path, WIFI_SCRIPT)
+            store_call(self._contracts.storage.delete, self._contracts.wifi.endpoint.path, WIFI_SCRIPT)
         except Exception as e:
             raise self._error(e, 'The network could not be forgotten')
 
     def remembered(self):
         """The network that is remembered in the Crazyflie, a Remembered, or None. Works over any link, the password is
         never given back."""
-        from cfclient.utils.camera_settings_store import _store_call
         try:
             wifi = self._contracts.wifi
-            steps = _store_call(self._contracts.storage.read, wifi.endpoint.path, WIFI_SCRIPT)
+            steps = store_call(self._contracts.storage.read, wifi.endpoint.path, WIFI_SCRIPT)
             by_path = {step.path: step.value for step in steps}
             ssid = by_path.get(wifi.path('ssid'))
             if ssid is None:

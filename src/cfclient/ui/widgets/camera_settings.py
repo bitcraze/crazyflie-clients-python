@@ -30,7 +30,7 @@ reported through settingChanged(name, value), which is where the camera lib
 should be hooked up.
 
 The color matrix, the gamma curve and the lens shading gains are not in it, they are tables of numbers for tuning,
-which a settings file can carry (see camera_settings_file.py).
+which a settings file can carry (Export and Import, the settings file of cf.camera in cflib).
 """
 
 import math
@@ -52,6 +52,7 @@ from cfclient.utils.camera_deck import (AE_DEFAULTS, AE_PERIODS_MAX, AE_PERIODS_
                                         NOISE_REDUCTION_STRENGTH_MAX,
                                         PICTURE_DEFAULTS, SATURATION_MAX, SHARPNESS_MAX, VIEW_HEIGHT,
                                         VIEW_WIDTH, crop_steps, valid_scales)
+from cfclient.utils.camera_settings_store import script_label
 from cfclient.utils.crop_selection import crop_to_selection, min_crop, selection_to_crop
 
 __author__ = 'Bitcraze AB'
@@ -85,8 +86,8 @@ FRAME_RATE_LIMITS = [None, 30, 15, 10, 5]
 WB_GAIN_RANGE = (50, int(GAIN_MAX * 100))
 UNAVAILABLE_TOOLTIP = 'Not available in this firmware yet'
 MESSAGE_SECONDS = 8
-STORE_SAVE_TIP = ('Store the settings the deck has now in the Crazyflie, which sets them each time the deck comes up. '
-                  'Only what is not the default is stored.')
+STORE_SAVE_TIP = ('Store the settings the deck has now in the Crazyflie, which sets them each time a camera deck comes '
+                  'up')
 STORE_RESET_TIP = 'Delete what is stored in the Crazyflie and set the defaults on the deck now'
 STORE_IMPORT_TIP = 'Set the settings of a file on the deck, and store them in the Crazyflie if you want'
 STORE_EXPORT_TIP = 'Write the settings the deck has now to a file'
@@ -1233,16 +1234,17 @@ class CameraSettingsPanel(QWidget):
         elif status is None:
             text, tip = 'Cannot store settings in this Crazyflie', problem
         else:
-            others = len(status.foreign)
-            if status.ours:
-                plural = '' if len(status.ours) == 1 else 's'
-                text = 'Stored: %d script%s, %d bytes' % (len(status.ours), plural, status.size)
+            others = status.foreign
+            if status.stored:
+                text = 'Stored: %d bytes' % status.size
             else:
                 text = 'Nothing stored, the deck starts with its defaults'
             tip = '%d bytes free in the Crazyflie' % status.free
             if others:
-                text += ' \u00b7 %d other script%s' % (others, '' if others == 1 else 's')
-                tip += '. Other scripts stored for the deck: %s' % ', '.join(i.name for i in status.foreign)
+                text += ' \u00b7 %d other script%s' % (len(others), '' if len(others) == 1 else 's')
+                tip += ('. Other scripts stored in the Crazyflie set camera settings after the stored ones, and win: %s'
+                        % '; '.join('%s (%s)' % (script_label(info), ', '.join(status.settings_of(info)))
+                                    for info in others))
         self._store_label.setText(text)
         self._store_label.setToolTip(tip)
 

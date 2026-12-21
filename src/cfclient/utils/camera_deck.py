@@ -50,23 +50,24 @@ from cflib.crazyflie.apiservice import (ApiserviceBusyError, ApiserviceDisconnec
                                         EndpointError, FirmwareErrno,
                                         EndpointNotReadyError, TrustedLinkRequiredError, UnexpectedResponseError,
                                         UnknownEndpointError)
-from cflib.crazyflie.apiservice import ValueType
 from cflib.crazyflie.apiservice_codec import MalformedValueError
-from cflib.crazyflie.camera import (CAMERA_CONTRACT, GAMMA_INPUTS, CameraFraming, CameraNotFoundError, Factor,
-                                    LensShadingGains, Rect, Rgb)
+from cflib.crazyflie.apiservice_storage import (ScriptNotFoundError, StoreFullError, StoreVersionError,
+                                                TargetAmbiguousError, TargetOfflineError)
+from cflib.crazyflie.camera import (CAMERA_CONTRACT, GAMMA_INPUTS, CameraFraming, CameraNotFoundError,
+                                    CameraSettingsFileError, Factor, LensShadingGains, Rect, Rgb)
 
 from cfclient.utils.stream_health import COUNTER_PATHS, DeckCounters
 
 __author__ = 'Bitcraze AB'
 __all__ = ['CAMERA_CONTRACT',
            'CameraDeck', 'CameraDeckError', 'CameraFraming', 'DEFAULT_FRAMING', 'check_framing',
-           'crop_steps', 'output_size', 'WIFI_SCRIPT', 'GAMMA_INPUTS', 'LensShadingGains', 'Rgb', 'valid_scales',
-           'SETTINGS', 'FRAME_RATE_MIN', 'FRAME_RATE_NO_LIMIT']
+           'crop_steps', 'output_size', 'store_call', 'WIFI_SCRIPT', 'GAMMA_INPUTS', 'LensShadingGains', 'Rgb',
+           'valid_scales', 'SETTINGS', 'FRAME_RATE_MIN', 'FRAME_RATE_NO_LIMIT']
 
 logger = logging.getLogger(__name__)
 
-# The script that remembers a Wifi network in the Crazyflie, see camera_wifi.py. It is not one of the camera settings,
-# and sorts before them, so that the deck is on the network when they are set.
+# The script that remembers a Wifi network in the Crazyflie, see camera_wifi.py, for the endpoint of the deck. It is not
+# one of the camera settings, which cf.camera stores for the camera contract: the Crazyflie runs those first.
 WIFI_SCRIPT = 'cfc.0_wifi'
 # The Crazyflie passed the request on and the deck did not answer, or could not be reached: it has stopped, and only
 # restarting it helps
@@ -409,6 +410,35 @@ def _translate(error):
     return CameraDeckError('error', str(error))
 
 
+def _translate_store(error):
+    """Turn what cflib raises for the API storage of the Crazyflie into a CameraDeckError with a message for the
+    user"""
+    if isinstance(error, StoreFullError):
+        return CameraDeckError('rejected', 'There is not enough room in the Crazyflie to store the settings. Delete '
+                                           'the other scripts stored in it.')
+    if isinstance(error, TargetOfflineError):
+        return CameraDeckError('busy', 'The camera deck has to be powered and up to store settings, it can take a '
+                                       'moment after it is switched on')
+    if isinstance(error, TargetAmbiguousError):
+        return CameraDeckError('rejected', 'There is more than one camera deck on this Crazyflie, the settings can '
+                                           'only be stored for one')
+    if isinstance(error, (StoreVersionError, UnknownEndpointError)):
+        return CameraDeckError('unavailable', 'This Crazyflie firmware cannot store settings, update it')
+    if isinstance(error, ScriptNotFoundError):
+        return CameraDeckError('error', 'The stored settings were not found')
+    return _translate(error)
+
+
+def store_call(function, *args):
+    """Call cflib for the API storage, and turn what it raises into a CameraDeckError"""
+    try:
+        return function(*args)
+    except CameraDeckError:
+        raise
+    except LIB_ERRORS as e:
+        raise _translate_store(e)
+
+
 class CameraDeck:
     """The settings of a camera deck, as the UI has them, given the Camera of cflib (cf.camera).
 
@@ -458,18 +488,11 @@ class CameraDeck:
 
     @property
     def storage(self):
-        """The API storage of the Crazyflie, where the settings can be kept for the next time the deck comes up"""
+        """The API storage of the Crazyflie (cf.apiservice.storage), to see what is stored in it. The settings are
+        stored with cf.camera, see camera_settings_store.py."""
         if self._storage is None:
             raise CameraDeckError('unavailable', 'This Crazyflie cannot store settings')
         return self._storage
-
-    def stored(self, name):
-        """A script of settings to store in the Crazyflie for the deck, to record() into. Nothing is written until it
-        is committed. Raises CameraDeckError."""
-        try:
-            return self.storage.stored(self._camera.endpoint(), name)
-        except LIB_ERRORS as e:
-            raise _translate(e)
 
     def stream_counters(self):
         """The stream counters of the deck, a DeckCounters of the frames since it booted. Raises CameraDeckError,
@@ -482,34 +505,6 @@ class CameraDeck:
                 raise CameraDeckError('unavailable', 'This camera deck firmware does not count the frames of the '
                                                      'stream')
             raise error
-
-    def record(self, script, name, value):
-        """Add a setting, with a value of the UI, to a script that is being recorded for the store of the Crazyflie.
-        Nothing is sent to the deck. Raises CameraDeckError."""
-        try:
-            if name == 'anti_flicker':
-                if value not in ('off', '50hz', '60hz'):
-                    raise CameraDeckError('rejected', 'anti-flicker is off, 50hz or 60hz')
-                if value != 'off':
-                    self._record_step(script, self._camera.mains_frequency, int(value[:2]))
-                self._record_step(script, self._camera.anti_flicker, value != 'off')
-                return
-            setting, lib = self._lib_setting(name)
-            if setting.to_lib is None:
-                raise CameraDeckError('rejected', 'This is only read from the camera deck')
-            self._record_step(script, lib, setting.to_lib(value))
-        except LIB_ERRORS as e:
-            raise _translate(e)
-
-    def _record_step(self, script, lib, value):
-        """A SET of a setting of cflib in a script. cflib has no call for it, the step is made from the path, the type
-        on the wire and the encoding of the setting. The path of a setting of cflib is in the namespace of the camera
-        contract ('color'), and the script needs the full path on the deck ('camera.color')."""
-        # TODO: ask cflib for a public way to record a setting, this uses its encoder
-        if isinstance(value, bool) and lib.value_type not in (ValueType.BOOL,):
-            raise TypeError('%s takes an int, not a bool' % lib.path)
-        encode = getattr(lib, '_encode', None)
-        script.set(self._camera.binding().path(lib.path), encode(value) if encode else value, lib.value_type)
 
     def _lib_setting(self, name):
         """The Setting of the UI and the setting of cflib it is. A setting that this cflib does not have yet is not
@@ -593,6 +588,31 @@ class CameraDeck:
         if scale is not None:
             framing = framing._replace(scale=Factor(scale, scale))
         return self.apply('framing', framing)
+
+    def export_settings(self, path):
+        """Write every setting the deck has that can be set to a file, the settings file of cf.camera (YAML). Raises
+        CameraDeckError, and OSError when the file cannot be written."""
+        try:
+            with open(path, 'w', encoding='utf-8') as file:
+                self._camera.export_settings(file)
+        except LIB_ERRORS as e:
+            raise _translate(e)
+
+    def import_settings(self, path):
+        """Set the settings of a file on the deck (cf.camera.import_settings()). The whole file is checked first, and a
+        file that is wrong is refused with nothing sent. A setting the deck refuses does not stop the others. Returns
+        the CameraDeckErrors of those, by the name of the setting in the file: empty when all were set. Raises
+        CameraDeckError, and OSError when the file cannot be read."""
+        try:
+            with open(path, encoding='utf-8') as file:
+                errors = self._camera.import_settings(file)
+        except CameraSettingsFileError as e:
+            raise CameraDeckError('rejected', str(e))
+        except UnicodeDecodeError:
+            raise CameraDeckError('rejected', 'Not a camera settings file')
+        except LIB_ERRORS as e:
+            raise _translate(e)
+        return {name: _translate(error) for name, error in errors.items()}
 
     def read_all(self):
         """Read every setting the client knows. Returns the values and the names of the settings the deck does not
