@@ -162,6 +162,7 @@ class PySDL2Reader():
         self._event_dispatcher = _SDLEventDispatcher(self._dispatch_events)
         self._event_dispatcher.start()
         self._devices = []
+        self._last_device_count = None
 
     def open(self, device_id):
         """Initialize the reading and open the device with deviceId and set
@@ -183,11 +184,13 @@ class PySDL2Reader():
 
     def devices(self):
         """List all the available devices."""
-        logger.info("Looking for devices")
+        logger.debug("Looking for devices")
         names = []
         if len(self._devices) == 0:
             nbrOfInputs = sdl2.joystick.SDL_NumJoysticks()
-            logger.info("Found {} devices".format(nbrOfInputs))
+            if nbrOfInputs != self._last_device_count:
+                logger.info("Found {} devices".format(nbrOfInputs))
+                self._last_device_count = nbrOfInputs
             for sdl_index in range(0, nbrOfInputs):
                 j = sdl2.joystick.SDL_JoystickOpen(sdl_index)
                 name = sdl2.joystick.SDL_JoystickName(j).decode("UTF-8")
