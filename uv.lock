@@ -47,7 +47,7 @@ requires-dist = [
     { name = "cflib", git = "https://github.com/bitcraze/crazyflie-lib-python?rev=80842afd95bb6028764d1ad6c6ad8ae31d6d1796" },
     { name = "numpy", specifier = "~=2.2" },
     { name = "pre-commit", marker = "extra == 'dev'" },
-    { name = "pyopengl", specifier = "~=3.1.7" },
+    { name = "pyopengl", specifier = ">=3.1.7,<4.1.0" },
     { name = "pyqt6", specifier = "~=6.11" },
     { name = "pyqt6-sip", specifier = "~=13.8" },
     { name = "pyqtgraph", specifier = "~=0.13" },
@@ -612,11 +612,11 @@ wheels = [
 
 [[package]]
 name = "pyopengl"
-version = "3.1.10"
+version = "4.0.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/6f/16/912b7225d56284859cd9a672827f18be43f8012f8b7b932bc4bd959a298e/pyopengl-3.1.10.tar.gz", hash = "sha256:c4a02d6866b54eb119c8e9b3fb04fa835a95ab802dd96607ab4cdb0012df8335", size = 1915580, upload-time = "2025-08-18T02:33:01.76Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/9e/06/a1586590f2040e23aae2001ff3ea8056af9fd45aa4116d6494f7ac89d371/pyopengl-4.0.0.tar.gz", hash = "sha256:6097b7f7eb48c01821eee11f313e403a7e92ff4010c894279b84429823355a38", size = 1837001, upload-time = "2026-12-13T20:47:20.874Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/de/e4/1ba6f44e491c4eece978685230dde56b14d51a0365bc1b774ddaa94d14cd/pyopengl-3.1.10-py3-none-any.whl", hash = "sha256:794a943daced39300879e4e47bd94525280685f42dbb5a998d336cfff151d74f", size = 3194996, upload-time = "2025-08-18T02:32:59.902Z" },
+    { url = "https://files.pythonhosted.org/packages/77/72/1cad445768bc91a4da0f7e52dfaf3acca1af279e7028beb7972cff4d1605/pyopengl-4.0.0-py3-none-any.whl", hash = "sha256:0defe8fb3b230d6e29e19c0527825d2a49bef2837be0c5a0b41885e14b05624f", size = 3094556, upload-time = "2026-12-13T20:47:19.008Z" },
 ]
 
 [[package]]
