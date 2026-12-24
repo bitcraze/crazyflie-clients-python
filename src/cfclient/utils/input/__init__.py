@@ -84,6 +84,7 @@ class JoystickReader(object):
     ASSISTED_CONTROL_HOVER = 3
 
     def __init__(self, do_device_discovery=True):
+        self._lost_device = None
         self._input_device = None
 
         self._mux = [NoMux(self), TakeOverSelectiveMux(self),
@@ -212,6 +213,7 @@ class JoystickReader(object):
         return self._mux
 
     def set_mux(self, name=None, mux=None):
+        self._lost_device = None
         old_mux = self._selected_mux
         if name:
             for m in self._mux:
@@ -325,6 +327,7 @@ class JoystickReader(object):
             # device_id = self._available_devices[device_name]
             # Check if we supplied a new map, if not use the preferred one
             device = self._get_device_from_name(device_name)
+            self._lost_device = None
             self._selected_mux.add_device(device, role)
             # Update the UI with the limiting for this device
             self.limiting_updated.call(device.limit_rp,
@@ -342,7 +345,23 @@ class JoystickReader(object):
                 "Could not find device {}".format(device_name))
         return False
 
+    @property
+    def lost_device(self):
+        return self._lost_device
+
+    def retry_input(self):
+        """Try once while the aircraft is disconnected, retaining the selected map."""
+        if self._lost_device is None or self._input_device is not None:
+            return False
+        if not self._lost_device.reconnect():
+            return False
+        self._lost_device = None
+        self._read_timer.start()
+        return True
+
     def resume_input(self):
+        if self._lost_device is not None:
+            return
         self._selected_mux.resume()
         self._read_timer.start()
 
@@ -529,7 +548,16 @@ class JoystickReader(object):
                                                 data.yaw, data.thrust)
             else:
                 self.input_updated.call(0, 0, 0, 0)
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, readers.DeviceDisconnected) and isinstance(self._selected_mux, NoMux):
+                self._read_timer.stop()
+                self._lost_device = exc.device
+                self._target_height = INITAL_TAGET_HEIGHT
+                try:
+                    self.input_updated.call(0, 0, 0, 0)
+                finally:
+                    self.device_error.call(exc.strerror)
+                return
             logger.warning("Exception while reading inputdevice: %s",
                            traceback.format_exc())
             self.device_error.call("Error reading from input device\n\n%s" %

@@ -29,11 +29,11 @@ to be mounted on /sys and /dev/input/js* to be readable.
 This module is very linux specific but should work on any CPU platform
 """
 import ctypes
-import glob
 import logging
 import os
 import struct
 import sys
+from pathlib import Path
 
 if not sys.platform.startswith('linux'):
     raise Exception("Only supported on Linux")
@@ -171,7 +171,7 @@ class _JS():
                 logger.info(str(e))
                 self._f.close()
                 self._f = None
-                raise IOError("Device has been disconnected")
+                raise
         except TypeError:
             pass
         except ValueError:
@@ -201,6 +201,42 @@ class Joystick():
         self.name = MODULE_NAME
         self._js = {}
         self._devices = []
+        self._identity = {}
+
+    @staticmethod
+    def _scan():
+        for path in Path('/sys/class/input').glob('js[0-9]*'):
+            info = path / 'device'
+            try:
+                identity = tuple((info / field).read_text().strip() for field in
+                                 ('name', 'id/bustype', 'id/vendor', 'id/product', 'id/version', 'uniq'))
+            except OSError:
+                # sysfs entries may disappear during enumeration.
+                continue
+            yield int(path.name[2:]), identity
+
+    def _matches(self, device_id):
+        return [num for num, identity in self._scan() if identity == self._identity[device_id]]
+
+    def reconnect(self, device_id):
+        # Keep the logical id used by the input map. Linux may reuse jsN
+        # for a different joystick or assign a new number on reconnect.
+        matches = self._matches(device_id)
+        if len(matches) != 1:
+            return False
+        old = self._js[device_id]
+        candidate = _JS(matches[0], old.name)
+        try:
+            candidate.open()
+            if (len(candidate.axes) != len(old.axes) or len(candidate.buttons) != len(old.buttons)
+                    or self._matches(device_id) != matches):
+                candidate.close()
+                return False
+        except (OSError, struct.error):
+            candidate.close()
+            return False
+        self._js[device_id] = candidate
+        return True
 
     def devices(self):
         """
@@ -210,12 +246,11 @@ class Joystick():
         """
 
         if len(self._devices) == 0:
-            syspaths = glob.glob("/sys/class/input/js*")
-
-            for path in syspaths:
-                device_id = int(os.path.basename(path)[2:])
-                with open(path + "/device/name") as namefile:
-                    name = namefile.read().strip()
+            for device_id, identity in self._scan():
+                if not os.access(f'/dev/input/js{device_id}', os.R_OK):
+                    continue
+                name = identity[0]
+                self._identity[device_id] = identity
                 self._js[device_id] = _JS(device_id, name)
                 self._devices.append({"id": device_id, "name": name})
 
