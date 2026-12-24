@@ -33,8 +33,9 @@ To create a new input device reader drop a .py file into this
 directory and it will be picked up automatically.
 """
 
+import errno
 import logging
-from ..inputreaderinterface import InputReaderInterface
+from ..inputreaderinterface import InputData, InputReaderInterface
 
 __author__ = 'Bitcraze AB'
 __all__ = ['InputDevice']
@@ -80,6 +81,14 @@ def devices():
     return available_devices
 
 
+class DeviceDisconnected(OSError):
+    """A reader capable of reconnecting lost its active device."""
+
+    def __init__(self, device):
+        super().__init__(errno.ENODEV, f'{device.name} disconnected')
+        self.device = device
+
+
 class InputDevice(InputReaderInterface):
 
     def __init__(self, dev_name, dev_id, dev_reader):
@@ -104,9 +113,25 @@ class InputDevice(InputReaderInterface):
     def set_dead_band(self, db):
         self.db = db
 
-    def read(self, include_raw=False):
-        [axis, buttons] = self._reader.read(self.id)
+    def reconnect(self):
+        if not self._reader.reconnect(self.id):
+            return False
+        self.data = InputData()
+        try:
+            axis, buttons = self._reader.read(self.id)
+        except OSError:
+            self.close()
+            return False
+        self._map_axes(axis)
+        neutral = 0 if self.input.springy_throttle else -1
+        if (any(buttons) or abs(self.data.thrust - neutral) > 0.1 or
+                any(abs(value) > 0.1 for value in (self.data.roll, self.data.pitch, self.data.yaw))):
+            self.close()
+            return False
+        self._old_thrust = self._old_raw_thrust = self._prev_thrust = self._last_time = 0
+        return True
 
+    def _map_axes(self, axis):
         # To support split axis we need to zero all the axis
         self.data.reset_axes()
 
@@ -122,6 +147,16 @@ class InputDevice(InputReaderInterface):
             except (KeyError, TypeError):
                 pass
             i += 1
+
+    def read(self, include_raw=False):
+        try:
+            axis, buttons = self._reader.read(self.id)
+        except OSError as exc:
+            if exc.errno == errno.ENODEV and hasattr(self._reader, 'reconnect'):
+                raise DeviceDisconnected(self) from exc
+            raise
+
+        self._map_axes(axis)
 
         # Workaround for fixing issues during mapping (remapping buttons while
         # they are pressed.

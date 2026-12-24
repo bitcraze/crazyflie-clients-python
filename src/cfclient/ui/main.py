@@ -54,6 +54,7 @@ from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtCore import pyqtSlot
 from PyQt6.QtCore import QDir
 from PyQt6.QtCore import QThread
+from PyQt6.QtCore import QTimer
 from PyQt6.QtCore import QUrl
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QAction
@@ -694,7 +695,19 @@ class MainUI(QtWidgets.QMainWindow, main_window_class):
 
     def _display_input_device_error(self, error):
         self.cf.close_link()
+        if self.joystickReader.lost_device is not None:
+            self._statusbar_label.setText(f'{error}. Reconnect with controls at rest and throttle down.')
+            QTimer.singleShot(1000, self._retry_input)
+            return
         QMessageBox.critical(self, "Input device error", error)
+
+    def _retry_input(self):
+        if self.joystickReader.lost_device is None:
+            return
+        if self.uiState == UIState.DISCONNECTED and self.joystickReader.retry_input():
+            self._update_input_device_footer()
+        else:
+            QTimer.singleShot(1000, self._retry_input)
 
     def _mux_selected(self, checked):
         """Called when a new mux is selected. The menu item contains a
