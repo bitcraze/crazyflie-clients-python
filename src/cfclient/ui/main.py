@@ -67,6 +67,7 @@ from PyQt6.QtWidgets import QMessageBox
 
 from .dialogs.cf2config import Cf2ConfigDialog
 from .dialogs.inputconfigdialogue import InputConfigDialogue
+from .dialogs.link_statistics import LinkStatisticsDialog
 from .dialogs.logconfigdialogue import LogConfigDialogue
 
 
@@ -229,6 +230,7 @@ class MainUI(QtWidgets.QMainWindow, main_window_class):
         self._log_error_signal.connect(self._logging_error)
 
         self.batteryBar.setTextVisible(False)
+        self._link_statistics = None
         self.linkQualityBar.setTextVisible(False)
 
         # Connect link quality feedback
@@ -271,6 +273,7 @@ class MainUI(QtWidgets.QMainWindow, main_window_class):
 
         self.toolboxes_menu_item = QMenu("Toolboxes", self.menuView, enabled=True)
         self.menuView.addMenu(self.toolboxes_menu_item)
+        self.menuView.addAction("Link statistics", self._show_link_statistics)
 
         self.loaded_tab_toolboxes = self.create_tab_toolboxes(self.tabs_menu_item,
                                                               self.toolboxes_menu_item,
@@ -454,7 +457,17 @@ class MainUI(QtWidgets.QMainWindow, main_window_class):
         self.uiState = UIState.DISCONNECTED
         self._update_ui_state()
 
+    def _show_link_statistics(self):
+        if self._link_statistics is None:
+            self._link_statistics = LinkStatisticsDialog(self.cf.link_statistics, self)
+            self._link_statistics.set_connected(self.uiState == UIState.CONNECTED)
+        self._link_statistics.show()
+        self._link_statistics.raise_()
+
     def _update_ui_state(self):
+        if self._link_statistics is not None:
+            self._link_statistics.set_connected(self.uiState == UIState.CONNECTED)
+
         if self.uiState == UIState.DISCONNECTED:
             self.setWindowTitle("Not connected")
             canConnect = self._connectivity_manager.get_interface() is not None
