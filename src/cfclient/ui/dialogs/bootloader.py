@@ -41,8 +41,9 @@ import os
 import re
 import threading
 from urllib.request import urlopen
-from urllib.error import URLError
+from http.client import HTTPException
 import zipfile
+import zlib
 
 from PyQt6 import QtWidgets, uic
 from PyQt6.QtCore import pyqtSlot, pyqtSignal, QThread, Qt
@@ -124,6 +125,7 @@ class BootloaderDialog(QtWidgets.QWidget, service_dialog_class):
         self._cold_boot_error_message = None
         self._state = self.UIState.DISCONNECTED
 
+        self._download_state = None
         self._releases = {}
         self._platform_widget_names = {}
         self._release_firmwares_found.connect(self._populate_firmware_dropdown)
@@ -278,6 +280,9 @@ class BootloaderDialog(QtWidgets.QWidget, service_dialog_class):
         """ Callback from firmware-downloader that retrieves all
             the latest firmware-releases.
         """
+        if not releases:
+            self.downloadStatus.setText('Could not load firmware releases.')
+            return
         platforms = set()
         for release in releases:
             release_name = release[0]
@@ -380,14 +385,29 @@ class BootloaderDialog(QtWidgets.QWidget, service_dialog_class):
         """ Callback when a release is successfully downloaded and
             save to release_path.
         """
+        previous = self._download_state
+        self._download_state = None
+        if previous is None:
+            return
+        if previous == self.UIState.DISCONNECTED or not release_path:
+            self.setSourceSelectionUiEnabled(True)
+            self.setUiState(previous)
+            self.downloadStatus.setText('Disconnected.' if previous == self.UIState.DISCONNECTED
+                                        else 'Download failed. Please try again.')
+            return
         self.downloadStatus.setText('Downloaded')
         self.clt.program.emit(release_path, '')
 
     def _load_thread_connection_event(self, new_sate):
+        if self._download_state is not None and new_sate == self.UIState.DISCONNECTED:
+            self._download_state = self.UIState.DISCONNECTED
         if self._state != self.UIState.FLASHING:
             self.setUiState(new_sate)
 
     def _fw_connection_state_changed(self, new_state):
+        if (self._download_state == self.UIState.FW_CONNECTED
+                and new_state == ConnectivityManager.UIState.DISCONNECTED):
+            self._download_state = self.UIState.DISCONNECTED
         if self._state != self.UIState.FLASHING:
             if new_state == ConnectivityManager.UIState.DISCONNECTED:
                 self.setUiState(self.UIState.DISCONNECTED)
@@ -438,6 +458,7 @@ class BootloaderDialog(QtWidgets.QWidget, service_dialog_class):
             mcu_to_flash = None
             self.clt.program.emit(self.imagePathLine.text(), mcu_to_flash)
         else:
+            self._download_state = self._state
             self.setUiState(self.UIState.FLASHING)
 
             requested_release = self.firmwareDropdown.currentText()
@@ -592,9 +613,9 @@ class FirmwareDownloader(QThread):
         """
         response = {}
         try:
-            with urlopen(RELEASE_URL) as resp:
+            with urlopen(RELEASE_URL, timeout=15) as resp:
                 response = json.load(resp)
-        except URLError:
+        except (OSError, HTTPException, ValueError):
             logger.warning(
                 'Failed to make web request to get firmware-release')
 
@@ -608,37 +629,29 @@ class FirmwareDownloader(QThread):
                     releases.append((download['name'], download['browser_download_url']))
                 release_list.append(releases)
 
-        if release_list:
-            signal.emit(release_list)
-        else:
-            logger.warning('Failed to parse firmware-releases in web request')
+        signal.emit(release_list)
+
+    @staticmethod
+    def _valid_zip(filepath):
+        try:
+            with zipfile.ZipFile(filepath) as archive:
+                return bool(archive.namelist()) and archive.testzip() is None
+        except (OSError, zipfile.BadZipFile, zlib.error, EOFError, RuntimeError):
+            return False
 
     def _download_release(self, signal, release_name, url):
-        """ Downloads the given release and calls the callback signal
-            if successful.
-        """
+        """Always notify the dialog. A missing path means no image should be programmed."""
         filepath = os.path.join(self._tempDirectory.name, release_name.split(' ')[-1])
         try:
-            # Check if we have an old file saved and if so, ensure it's a valid
-            # zipfile and then call signal
-            with open(filepath, 'rb') as f:
-                previous_release = zipfile.ZipFile(f)
-                # testzip returns None if it's OK.
-                if previous_release.testzip() is None:
-                    logger.info('Using same firmware-release file at'
-                                '%s' % filepath)
-                    signal.emit(release_name, filepath)
-                    return
-        except FileNotFoundError:
-            try:
-                # Fetch the file with a new web request and save it to
-                # a temporary file.
-                with urlopen(url) as response:
-                    with open(filepath, 'wb') as release_file:
-                        release_file.write(response.read())
-                    logger.info('Created temporary firmware-release file at'
-                                '%s' % filepath)
-                    signal.emit(release_name, filepath)
-            except URLError:
-                logger.warning('Failed to make web request to get requested'
-                               ' firmware-release')
+            if not self._valid_zip(filepath):
+                with urlopen(url, timeout=15) as response:
+                    data = response.read()
+                with open(filepath, 'wb') as release_file:
+                    release_file.write(data)
+                if not self._valid_zip(filepath):
+                    raise zipfile.BadZipFile('Invalid firmware archive')
+        except Exception:
+            logger.exception('Failed to download or validate firmware release')
+            signal.emit(release_name, None)
+            return
+        signal.emit(release_name, filepath)
