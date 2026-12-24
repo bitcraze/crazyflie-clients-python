@@ -5,7 +5,9 @@ from threading import Thread
 from unittest.mock import Mock
 from unittest.mock import patch
 
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtCore import Qt
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QApplication, QDialogButtonBox
 from cflib.crazyflie.link_statistics import LinkStatistics
 from cfclient.ui.dialogs.link_statistics import LinkStatisticsDialog
 
@@ -67,3 +69,15 @@ class LinkStatisticsTest(unittest.TestCase):
         self.assertFalse(self.dialog._timer.isActive())
         self.dialog.show()
         self.assertEqual(len(caller.callbacks), 1)
+
+    def test_close_button_and_escape(self):
+        box = self.dialog.findChild(QDialogButtonBox)
+        button = box.button(QDialogButtonBox.StandardButton.Close)
+        self.assertTrue(button.isVisible())
+        QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+        self.assertFalse(self.dialog.isVisible())
+        self.assertFalse(self.stats.link_quality_updated.callbacks)
+        self.dialog.show()
+        QTest.keyClick(self.dialog, Qt.Key.Key_Escape)
+        self.assertFalse(self.dialog.isVisible())
+        self.assertFalse(self.stats.link_quality_updated.callbacks)

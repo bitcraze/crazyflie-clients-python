@@ -6,7 +6,7 @@ from time import monotonic
 
 import pyqtgraph as pg
 from PyQt6.QtCore import QTimer
-from PyQt6.QtWidgets import QDialog, QGridLayout, QLabel, QVBoxLayout
+from PyQt6.QtWidgets import QDialog, QDialogButtonBox, QGridLayout, QLabel, QVBoxLayout
 
 
 class LinkStatisticsDialog(QDialog):
@@ -53,6 +53,9 @@ class LinkStatisticsDialog(QDialog):
         graph.showGrid(x=True, y=True, alpha=0.25)
         self._curve = graph.plot(pen=pg.mkPen('#19ad96', width=2))
         layout.addWidget(graph)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
 
     def set_connected(self, connected):
         if self._connected == connected:
