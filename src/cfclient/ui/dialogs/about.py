@@ -27,7 +27,10 @@
 The about dialog.
 """
 
+import platform
 import sys
+from html import escape
+from importlib import metadata
 
 import cfclient
 import cflib.crtp
@@ -49,7 +52,8 @@ DEBUG_INFO_FORMAT = """
 <b>Cfclient</b><br>
 Cfclient version: {version}<br>
 System: {system}<br>
-Python: {pmajor}.{pminor}.{pmicro}<br>
+Python: {pmajor}.{pminor}.{pmicro} ({compiler})<br>
+{packages}
 Qt: {qt_version}<br>
 PyQt: {pyqt_version}<br>
 <br>
@@ -85,6 +89,30 @@ FIRMWARE_FORMAT = "{:x}{:x} ({})"
 DECK_FORMAT = "{}: rev={}, adr={}<br>"
 
 
+def _system_description():
+    system = f'{platform.system()} {platform.release()}'
+    if sys.platform.startswith('linux'):
+        try:
+            system = platform.freedesktop_os_release().get('PRETTY_NAME', system)
+        except OSError:
+            pass
+    elif sys.platform == 'darwin':
+        system = f'macOS {platform.mac_ver()[0]}'
+    return f'{system} ({platform.machine()})'
+
+
+def _package_versions():
+    lines = []
+    for name in ('cflib', 'pyqtgraph', 'numpy', 'pyusb'):
+        try:
+            version = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            # Frozen builds may omit distribution metadata.
+            version = 'unknown'
+        lines.append(f'{name}: {escape(version)}<br>')
+    return ''.join(lines)
+
+
 class AboutDialog(QtWidgets.QWidget, about_widget_class):
     _disconnected_signal = pyqtSignal(str)
     _cb_deck_data_updated_signal = pyqtSignal(object)
@@ -98,6 +126,7 @@ class AboutDialog(QtWidgets.QWidget, about_widget_class):
         self._name_label.setText(
             self._name_label.text().replace('#version#', cfclient.VERSION))
 
+        self._packages = _package_versions()
         self._interface_text = ""
         self._imu_sensors_text = ""
         self._imu_sensor_test_text = ""
@@ -161,7 +190,9 @@ class AboutDialog(QtWidgets.QWidget, about_widget_class):
         self._debug_out.setHtml(
             DEBUG_INFO_FORMAT.format(
                 version=cfclient.VERSION,
-                system=sys.platform,
+                system=escape(_system_description()),
+                compiler=escape(platform.python_compiler()),
+                packages=self._packages,
                 pmajor=sys.version_info.major,
                 pminor=sys.version_info.minor,
                 pmicro=sys.version_info.micro,
